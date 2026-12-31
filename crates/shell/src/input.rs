@@ -20,7 +20,7 @@ use smooth_core::layout::{drop_at, drop_index, move_item, Item, Seat};
 use smooth_core::start::{Drag, Target, Tile};
 use smooth_core::tasks::pointer_moved;
 use smooth_core::{rect, Rect};
-use smooth_platform::{apps, audio, clipboard, keys, util, wins};
+use smooth_platform::{apps, audio, clipboard, keyboard, keys, util, wins};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -1264,6 +1264,7 @@ impl App {
         match self.panel()? {
             What::Start if self.st.start_folder.is_some() => None,
             What::Start => Some(Field::Search),
+            What::Switcher => Some(Field::Filter),
             What::Clips => Some(Field::Clips),
             What::Settings(_) => Some(Field::Find),
             _ => None,
@@ -1525,6 +1526,9 @@ impl App {
             }
             VK_APPS | VK_F10 if (k == VK_APPS || shift) && !menu => return self.press_focus(true),
             _ => {}
+        }
+        if release_focus_for_edit(k, menu, self.st.field, self.focus.is_some()) {
+            self.show_focus(None);
         }
         if let (Some(f), None) = (self.st.field, self.focus) {
             if self.edit_key(f, k, ctrl, shift) {
@@ -1872,7 +1876,8 @@ impl App {
                 }
             }
             Key::Native(k, shift) => self.native(VIRTUAL_KEY(k), shift),
-            Key::SwitchKey(k) => self.switch_key(VIRTUAL_KEY(k)),
+            Key::SwitchKey { vk, shift, ctrl, alt_gr } => self.switch_key(VIRTUAL_KEY(vk), shift, ctrl, alt_gr),
+            Key::SwitchChar(c) => self.switch_char(c),
             Key::SwitchDone => {
                 if let Some(&h) = self.st.switch.get(self.st.selected) {
                     self.pick_window(h);
@@ -1999,51 +2004,56 @@ impl App {
             self.cancel_switch();
         }
     }
-    fn switch_key(&mut self, k: VIRTUAL_KEY) {
+    fn switch_char(&mut self, c: char) {
+        let has_text = !self.st.query(Field::Filter).is_empty();
+        let Some(s) = switch_filter_char(c, has_text) else { return };
+        self.st.drafts.entry(Field::Filter).or_default().insert(&s);
+        self.filter_switcher();
+    }
+    fn switch_key(&mut self, k: VIRTUAL_KEY, shift: bool, ctrl: bool, alt_gr: bool) {
         let filter = !self.st.query(Field::Filter).is_empty();
         match self.ahead(k) {
-            VK_ESCAPE => return self.cancel_switch(),
-            VK_LEFT => return self.choose(-1),
-            VK_RIGHT => return self.choose(1),
-            VK_UP | VK_DOWN => return self.go_switcher(if k == VK_UP { -1.0 } else { 1.0 }),
+            VK_ESCAPE => self.cancel_switch(),
+            VK_LEFT => self.choose(-1),
+            VK_RIGHT => self.choose(1),
+            VK_UP | VK_DOWN => self.go_switcher(if k == VK_UP { -1.0 } else { 1.0 }),
             VK_DELETE => {
                 if let Some(h) = self.st.switch.get(self.st.selected).copied() {
                     self.keyboard_select(self.st.selected);
                     self.close_window(h);
                 }
-                return;
             }
-            VK_RETURN => return self.key(keys::Key::SwitchDone),
+            VK_RETURN => self.key(keys::Key::SwitchDone),
             VIRTUAL_KEY(0x31..=0x39) if !filter => {
                 let i = (k.0 - VK_1.0) as usize;
                 if i < self.st.switch.len() {
                     self.st.selected = i;
                     self.key(keys::Key::SwitchDone);
                 }
-                return;
             }
-            VK_BACK => self.st.drafts.entry(Field::Filter).or_default().delete(Move::Left),
+            VK_BACK => {
+                self.st.drafts.entry(Field::Filter).or_default().delete(Move::Left);
+                self.filter_switcher();
+            }
             _ => {
-                let mut state = [0u8; 256];
-                let mut buf = [0u16; 4];
-                let text = unsafe {
-                    let _ = GetKeyboardState(&mut state);
-                    // Alt is held during Alt+Tab; clear it unless Ctrl is down too (AltGr).
-                    if state[VK_CONTROL.0 as usize] & 0x80 == 0 {
-                        state[VK_MENU.0 as usize] = 0;
-                        state[VK_LMENU.0 as usize] = 0;
-                        state[VK_RMENU.0 as usize] = 0;
+                if ctrl {
+                    return;
+                }
+                let front = wins::foreground();
+                let target = switcher_layout_target(front, self.before, self.screens.iter().any(|s| s.input == front));
+                let mut changed = false;
+                for c in keyboard::key_chars(target, k.0, shift, alt_gr).chars() {
+                    let has_text = !self.st.query(Field::Filter).is_empty();
+                    if let Some(s) = switch_filter_char(c, has_text) {
+                        self.st.drafts.entry(Field::Filter).or_default().insert(&s);
+                        changed = true;
                     }
-                    let scan = MapVirtualKeyW(k.0 as u32, MAPVK_VK_TO_VSC);
-                    // Flag 4 leaves Windows' dead-key state alone.
-                    let n = ToUnicode(k.0 as u32, scan, Some(&state), &mut buf, 4);
-                    (n > 0).then(|| String::from_utf16_lossy(&buf[..n as usize]))
-                };
-                let Some(s) = text.filter(|s| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == ' ')) else { return };
-                self.st.drafts.entry(Field::Filter).or_default().insert(&s.to_lowercase());
+                }
+                if changed {
+                    self.filter_switcher();
+                }
             }
         }
-        self.filter_switcher();
     }
     /// One row up or down.
     fn go_switcher(&mut self, dy: f32) {
@@ -2461,6 +2471,35 @@ fn clicked_again(from: (i32, i32), at: (i32, i32), since: Duration, empty: bool)
     !pointer_moved(&mut Some(from), at) && (empty || since < Duration::from_millis(500))
 }
 
+/// UniKey/EVKey injects `VK_BACK` right before the composed vowel; release button focus back to the
+/// active text field (just like `WM_CHAR`) so the raw base letter is deleted instead of doubled,
+/// while leaving popup menus and fieldless panels untouched.
+fn release_focus_for_edit(k: VIRTUAL_KEY, menu: bool, field: Option<Field>, focused: bool) -> bool {
+    k == VK_BACK && !menu && field.is_some() && focused
+}
+
+/// Prefer the live foreground window's layout when the switcher left keyboard focus with that app,
+/// falling back to `before` only when Smooth's own overlay took foreground focus (e.g. over a game).
+fn switcher_layout_target(front: isize, before: isize, front_is_ours: bool) -> isize {
+    if front_is_ours && before != 0 {
+        before
+    } else {
+        front
+    }
+}
+
+/// Normalize a character typed into the Alt+Tab switcher filter, accepting Unicode letters,
+/// digits, spaces, and trailing combining marks (such as Vietnamese tone accents).
+fn switch_filter_char(c: char, has_text: bool) -> Option<String> {
+    let combining = matches!(c, '\u{300}'..='\u{36f}' | '\u{64b}'..='\u{65f}' | '\u{670}' | '\u{200c}');
+    if c.is_alphanumeric() || c == ' ' {
+        Some(c.to_lowercase().collect())
+    } else if has_text && combining {
+        Some(c.to_string())
+    } else {
+        None
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2567,5 +2606,56 @@ mod tests {
         assert!(pointer_moved(&mut origin, (505, 300)));
         assert_eq!(origin, None);
         assert!(pointer_moved(&mut origin, (500, 300)));
+    }
+
+    #[test]
+    fn backspace_with_field_and_focus_releases_focus_for_unikey_replace() {
+        assert!(release_focus_for_edit(VK_BACK, false, Some(Field::Search), true));
+        assert!(!release_focus_for_edit(VK_BACK, true, Some(Field::Search), true), "open popup menu keeps its focus");
+        assert!(!release_focus_for_edit(VK_BACK, false, None, true), "panel without text field keeps its focus");
+        assert!(!release_focus_for_edit(VK_BACK, false, Some(Field::Search), false));
+        assert!(!release_focus_for_edit(VK_LEFT, false, Some(Field::Search), true));
+
+        // Simulate typing `"te"`, focusing a result action, then receiving UniKey's `VK_BACK` + `'ế'`.
+        let mut draft = TextBox::new("te");
+        let mut focused = true;
+        if release_focus_for_edit(VK_BACK, false, Some(Field::Search), focused) {
+            focused = false;
+        }
+        if !focused {
+            draft.delete(Move::Left);
+        }
+        draft.insert("ế");
+        assert_eq!((draft.text.as_str(), focused), ("tế", false));
+    }
+
+    #[test]
+    fn switcher_filter_accepts_vietnamese_unicode_and_combining_marks() {
+        assert_eq!(switch_filter_char('Ế', false).as_deref(), Some("ế"));
+        assert_eq!(switch_filter_char('Đ', false).as_deref(), Some("đ"));
+        assert_eq!(switch_filter_char('ư', true).as_deref(), Some("ư"));
+        assert_eq!(switch_filter_char(' ', false).as_deref(), Some(" "));
+        assert_eq!(switch_filter_char('\u{0301}', false), None, "orphan combining tone on empty filter is ignored");
+        assert_eq!(switch_filter_char('\u{0301}', true).as_deref(), Some("\u{0301}"));
+        assert_eq!(switch_filter_char('\x08', true), None);
+        assert_eq!(switch_filter_char('\x1b', false), None);
+
+        // End-to-end UniKey sequence into `Field::Filter` (`'t'`, `'e'`, `VK_BACK`, `'ế'`, `'t'`) matches Vietnamese window title.
+        let mut filter = TextBox::default();
+        for c in ['t', 'e'] {
+            let s = switch_filter_char(c, !filter.is_empty()).unwrap();
+            filter.insert(&s);
+        }
+        filter.delete(Move::Left);
+        for c in ['Ế', 't'] {
+            let s = switch_filter_char(c, !filter.is_empty()).unwrap();
+            filter.insert(&s);
+        }
+        assert_eq!(filter.text, "tết");
+        assert!(smooth_core::search::score_exact(&filter.text, "Kế hoạch Tết 2027 - Word").is_some());
+        assert!(smooth_core::search::score_exact(&filter.text, "Visual Studio Code").is_none());
+        assert_eq!(switcher_layout_target(200, 100, false), 200, "desktop Alt+Tab uses live foreground window even if Settings left a stale before");
+        assert_eq!(switcher_layout_target(999, 100, true), 100, "game/fullscreen Alt+Tab uses underlying window when Smooth holds focus");
+        assert_eq!(switcher_layout_target(999, 0, true), 999);
     }
 }

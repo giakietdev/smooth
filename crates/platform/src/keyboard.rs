@@ -125,6 +125,54 @@ fn layout(thread: u32) -> Option<isize> {
     let k = unsafe { GetKeyboardLayout(thread) };
     (thread != 0 && !k.is_invalid()).then_some(k.0 as isize)
 }
+
+/// Translate a virtual key using `window`'s active keyboard layout (falling back to the calling
+/// thread's layout) without disturbing dead-key state or letting a held Switcher `Alt` suppress text.
+pub fn key_chars(window: isize, vk: u16, shift: bool, alt_gr: bool) -> String {
+    unsafe {
+        let thread = if window != 0 { typed_into(hwnd(window)).1 } else { 0 };
+        let mut hkl = GetKeyboardLayout(thread);
+        if hkl.is_invalid() {
+            hkl = GetKeyboardLayout(0);
+        }
+        key_chars_with_hkl(vk, shift, alt_gr, hkl)
+    }
+}
+
+fn key_chars_with_hkl(vk: u16, shift: bool, alt_gr: bool, hkl: HKL) -> String {
+    if VIRTUAL_KEY(vk) == VK_PACKET {
+        return String::new();
+    }
+    unsafe {
+        let mut state = [0u8; 256];
+        if shift {
+            state[VK_SHIFT.0 as usize] = 0x80;
+            state[VK_LSHIFT.0 as usize] = 0x80;
+        }
+        if alt_gr {
+            state[VK_CONTROL.0 as usize] = 0x80;
+            state[VK_LCONTROL.0 as usize] = 0x80;
+            state[VK_MENU.0 as usize] = 0x80;
+            state[VK_RMENU.0 as usize] = 0x80;
+        }
+        let scan = MapVirtualKeyExW(vk as u32, MAPVK_VK_TO_VSC, Some(hkl));
+        let mut buf = [0u16; 8];
+        // Flag 0x4 (Windows 10 1607+): do not modify the kernel/thread dead-key state.
+        let n = ToUnicodeEx(vk as u32, scan, &state, &mut buf, 0x4, Some(hkl));
+        if n > 0 {
+            return String::from_utf16_lossy(&buf[..n as usize]);
+        }
+        let raw = if n == 0 && !alt_gr { MapVirtualKeyExW(vk as u32, MAPVK_VK_TO_CHAR, Some(hkl)) } else { 0 };
+        map_char_fallback(n, alt_gr, raw).map_or_else(String::new, |c| c.to_string())
+    }
+}
+
+fn map_char_fallback(n: i32, alt_gr: bool, raw: u32) -> Option<char> {
+    if n != 0 || alt_gr || raw & 0x8000_0000 != 0 {
+        return None;
+    }
+    char::from_u32(raw & 0xffff).filter(|c| *c != '\0')
+}
 /// Ask the input method of a window whether it is on, and how it writes. A program that hangs is not waited for.
 fn mode(h: HWND) -> Option<(bool, u32)> {
     const OPEN: usize = 5;
@@ -249,5 +297,16 @@ mod tests {
         let (part, thread) = typed_into(hwnd(0x7FFF_FFF0));
         assert_eq!((id(part), thread, layout(thread)), (0x7FFF_FFF0, 0, None));
         assert!(!ids().is_empty());
+    }
+    #[test]
+    fn key_chars_translates_without_alt_interference_and_ignores_vk_packet() {
+        let hkl = unsafe { GetKeyboardLayout(0) };
+        assert_eq!(key_chars_with_hkl(VK_PACKET.0, false, false, hkl), "");
+        assert_eq!(key_chars(0, VK_SPACE.0, false, false), " ");
+        assert!(!key_chars(0, VK_A.0, false, false).is_empty());
+        assert_eq!(map_char_fallback(-1, false, 0x8000_0301), None, "dead key must never leak accent");
+        assert_eq!(map_char_fallback(0, false, 0x8000_005E), None, "MAPVK dead-key flag must be rejected");
+        assert_eq!(map_char_fallback(0, true, 'x' as u32), None, "unbound AltGr chord must not fall back to base key");
+        assert_eq!(map_char_fallback(0, false, 'a' as u32), Some('a'));
     }
 }

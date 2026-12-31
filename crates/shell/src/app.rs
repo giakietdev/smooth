@@ -1302,6 +1302,9 @@ impl App {
                     self.tray_foreground(false);
                     return;
                 }
+                if on {
+                    self.look_at_keyboard();
+                }
                 // The first click on an icon may bring its program forward; the second one still needs the icon.
                 if !on && self.tray_click.is_some() {
                     return;
@@ -1556,10 +1559,11 @@ impl App {
     }
     /// See what the window in front is typed into with, if anybody can see the answer.
     pub fn look_at_keyboard(&mut self) {
-        let on = self.st.cfg.status.keyboard != Shows::Never && self.st.cfg.status.names_keyboard(&keyboard::ids());
+        let ids = keyboard::ids();
+        let on = self.st.cfg.status.keyboard != Shows::Never && self.st.cfg.status.names_keyboard(&ids);
         let seen = on && self.visible && !self.game;
-        let two_ways = self.st.keyboard.layouts.iter().any(|l| smooth_core::keyboard::writes_two_ways(l.id));
-        keys::LANGUAGE.store(seen as u8 + (seen && two_ways) as u8, Relaxed);
+        let level = language_watch_level(seen, &ids, &self.st.keyboard.layouts);
+        keys::LANGUAGE.store(level, Relaxed);
         if !on {
             if self.to.keyboard.take().is_some() {
                 self.st.keyboard = Default::default();
@@ -1598,7 +1602,7 @@ impl App {
         let now = &self.st.keyboard;
         let show = self.keyboard_notice.show(was.window, was.id, now.window, now.id, Instant::now());
         // Another window may well have another language, or Windows may apply it moments after switching. That is no news, only a change is.
-        if self.st.cfg.status.keyboard_pill && show {
+        if show && should_announce_language_pill(self.st.cfg.status.keyboard_pill, &was, now) {
             let name = now.layout().map_or(String::new(), |l| l.name.clone());
             self.st.hush();
             self.st.keyboard_until = Some(Instant::now() + Duration::from_millis(1500));
@@ -4152,6 +4156,27 @@ fn flash_action(flashing: isize, flashing_root: isize, active: isize, front: isi
     FlashAction::Notify
 }
 
+/// Hook level for `keys::LANGUAGE`: `0` when unseen or when only a single non-CJK Windows layout
+/// exists (avoiding useless `Ctrl+Shift` probes for external tools like UniKey), `1` for multi-layout
+/// switching, and `2` when any installed or active layout writes in two ways (CJK IME).
+fn language_watch_level(seen: bool, ids: &[isize], known: &[smooth_core::keyboard::Layout]) -> u8 {
+    if !seen {
+        return 0;
+    }
+    let two_ways = ids.iter().any(|id| smooth_core::keyboard::writes_two_ways(*id)) || known.iter().any(|l| smooth_core::keyboard::writes_two_ways(l.id));
+    if two_ways {
+        2
+    } else {
+        (ids.len() > 1) as u8
+    }
+}
+
+/// Announce the keyboard language in the pill only when the active HKL of the same window genuinely
+/// changed to a valid layout (never when `Ctrl+Shift` leaves the Windows layout unchanged).
+fn should_announce_language_pill(enabled: bool, was: &keyboard::Now, now: &keyboard::Now) -> bool {
+    enabled && was.id != 0 && now.id != 0 && was.id != now.id && was.window == now.window && now.layout().is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4268,6 +4293,25 @@ mod tests {
         assert_eq!(active_levels(false, false, live), None);
         assert_eq!(active_levels(true, false, live), None);
         assert_eq!(active_levels(false, true, live), None);
+    }
+
+    #[test]
+    fn language_watch_and_pill_ignore_single_layout_unikey_toggles() {
+        let (en, vi, ja) = (0x0409_0409, 0x042A_042A, 0x0411_0411);
+        assert_eq!(language_watch_level(false, &[en, vi], &[]), 0);
+        assert_eq!(language_watch_level(true, &[en], &[]), 0, "single non-CJK layout never needs Key::Language hook");
+        assert_eq!(language_watch_level(true, &[en, vi], &[]), 1);
+        assert_eq!(language_watch_level(true, &[ja], &[]), 2, "CJK detected even before first worker reply");
+
+        let layouts = vec![
+            smooth_core::keyboard::Layout { id: en, language: "en".into(), region: "US".into(), name: "English".into(), short: "EN".into() },
+            smooth_core::keyboard::Layout { id: vi, language: "vi".into(), region: "VN".into(), name: "Vietnamese".into(), short: "VI".into() },
+        ];
+        let state = |window, id| keyboard::Now { window, layouts: layouts.clone(), id, sign: None, refused: false };
+        assert!(!should_announce_language_pill(true, &state(10, en), &state(10, en)), "unchanged HKL must not flash pill");
+        assert!(!should_announce_language_pill(true, &state(10, en), &state(20, vi)), "switching windows is not a layout change");
+        assert!(!should_announce_language_pill(true, &state(10, 0), &state(10, en)), "initial lookup must not flash pill");
+        assert!(should_announce_language_pill(true, &state(10, en), &state(10, vi)));
     }
     fn bat(percent: u8, charging: bool, plugged: bool, saver: bool, minutes: Option<u32>) -> power::Battery {
         power::Battery { percent, charging, plugged, saver, minutes }
