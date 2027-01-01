@@ -1,0 +1,405 @@
+//! Pure data model, geometry, and item operations for Desktop Glass Folders.
+use crate::{rect, Rect};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+pub const DEFAULT_SNAP: f32 = 12.0;
+pub const HEADER_H: f32 = 38.0;
+pub const MIN_W: f32 = 204.0;
+pub const MIN_H: f32 = 148.0;
+pub const TILE_W: f32 = 84.0;
+pub const TILE_H: f32 = 88.0;
+pub const DEFAULT_W: f32 = 300.0;
+pub const DEFAULT_H: f32 = 260.0;
+pub const BODY_PAD: f32 = 10.0;
+pub const CASCADE_STEP: f32 = 28.0;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopCfg {
+    pub enabled: bool,
+    pub hidden: bool,
+    pub locked: bool,
+    pub toggle_key: bool,
+    pub snap: f32,
+    pub boxes: Vec<DesktopBox>,
+}
+
+impl Default for DesktopCfg {
+    fn default() -> Self {
+        Self { enabled: false, hidden: false, locked: false, toggle_key: true, snap: DEFAULT_SNAP, boxes: vec![] }
+    }
+}
+
+impl DesktopCfg {
+    /// Next unused non-zero box id.
+    pub fn next_id(&self) -> u32 {
+        self.boxes.iter().map(|b| b.id).max().unwrap_or(0).saturating_add(1).max(1)
+    }
+
+    pub fn repair(&mut self) {
+        self.snap = if self.snap.is_finite() { self.snap.clamp(0.0, 48.0).round() } else { DEFAULT_SNAP };
+        let mut used = HashSet::new();
+        let mut next = self.boxes.iter().map(|b| b.id).max().unwrap_or(0).saturating_add(1).max(1);
+        for b in &mut self.boxes {
+            if b.id == 0 || !used.insert(b.id) {
+                while !used.insert(next) {
+                    next = next.saturating_add(1).max(1);
+                }
+                b.id = next;
+                next = next.saturating_add(1).max(1);
+            }
+            if !b.x.is_finite() {
+                b.x = 40.0;
+            }
+            if !b.y.is_finite() {
+                b.y = 40.0;
+            }
+            b.w = if b.w.is_finite() { b.w.max(MIN_W) } else { DEFAULT_W };
+            b.h = if b.h.is_finite() { b.h.max(MIN_H) } else { DEFAULT_H };
+            b.items.retain(|item| match item {
+                DesktopItem::App { id } => !id.trim().is_empty(),
+                DesktopItem::Path { path, .. } => !path.trim().is_empty(),
+            });
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopBox {
+    pub id: u32,
+    pub title: String,
+    /// Stable monitor key (`MonitorName.path` or fallback device name).
+    pub monitor: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub collapsed: bool,
+    pub items: Vec<DesktopItem>,
+}
+
+impl Default for DesktopBox {
+    fn default() -> Self {
+        Self { id: 0, title: String::new(), monitor: String::new(), x: 40.0, y: 40.0, w: DEFAULT_W, h: DEFAULT_H, collapsed: false, items: vec![] }
+    }
+}
+
+impl DesktopBox {
+    /// Current visible bounds in monitor-relative DIP (header-only when collapsed).
+    pub fn rect(&self) -> Rect {
+        rect(self.x, self.y, self.w, if self.collapsed { HEADER_H } else { self.h })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum DesktopItem {
+    App { id: String },
+    Path { path: String, label: String },
+}
+
+/// Round `v` to the nearest multiple of `step` when `step > 1.0`, else to the nearest integer.
+pub fn snap(v: f32, step: f32) -> f32 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    if step > 1.0 && step.is_finite() {
+        (v / step).round() * step
+    } else {
+        v.round()
+    }
+}
+
+/// Keep a box at least `MIN_W` wide, `HEADER_H` (or `MIN_H`) tall, and within `work`.
+pub fn clamp_box(r: Rect, work: Rect, collapsed: bool) -> Rect {
+    let max_w = work.w.max(MIN_W);
+    let max_h = work.h.max(MIN_H);
+    let w = if r.w.is_finite() { r.w } else { DEFAULT_W }.clamp(MIN_W, max_w);
+    let h = if collapsed { HEADER_H } else { if r.h.is_finite() { r.h } else { DEFAULT_H }.clamp(MIN_H, max_h) };
+    let max_x = (work.right() - w).max(work.x);
+    let max_y = (work.bottom() - h).max(work.y);
+    let x = if r.x.is_finite() { r.x } else { work.x }.clamp(work.x, max_x);
+    let y = if r.y.is_finite() { r.y } else { work.y }.clamp(work.y, max_y);
+    rect(x.round(), y.round(), w.round(), h.round())
+}
+
+/// Pick a non-overlapping staggered starting rectangle on `monitor` within `work`.
+pub fn cascade_rect(existing: &[DesktopBox], monitor: &str, work: Rect) -> Rect {
+    let margin = 32.0;
+    let base_x = work.x + margin;
+    let base_y = work.y + margin;
+    let mut col_shift = 0.0;
+    let mut cand = clamp_box(rect(base_x, base_y, DEFAULT_W, DEFAULT_H), work, false);
+    for _ in 0..32 {
+        let overlaps = existing.iter().any(|b| b.monitor == monitor && (b.x - cand.x).abs() < 16.0 && (b.y - cand.y).abs() < 16.0);
+        if !overlaps {
+            break;
+        }
+        let next_x = cand.x + CASCADE_STEP;
+        let next_y = cand.y + CASCADE_STEP;
+        if next_x + cand.w > work.right() || next_y + cand.h > work.bottom() {
+            col_shift += CASCADE_STEP * 2.0;
+            let wrapped_x = base_x + col_shift;
+            cand = if wrapped_x + cand.w > work.right() {
+                clamp_box(rect(base_x, base_y, DEFAULT_W, DEFAULT_H), work, false)
+            } else {
+                clamp_box(rect(wrapped_x, base_y, DEFAULT_W, DEFAULT_H), work, false)
+            };
+        } else {
+            cand = clamp_box(rect(next_x, next_y, DEFAULT_W, DEFAULT_H), work, false);
+        }
+    }
+    cand
+}
+
+/// Number of icon columns that fit in `inner_w`, always at least 2.
+pub fn grid_cols(inner_w: f32) -> usize {
+    ((inner_w.max(0.0) / TILE_W).floor() as usize).max(2)
+}
+
+/// Total scrollable content height for `count` items across `cols` columns.
+pub fn grid_content_h(count: usize, cols: usize) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    count.div_ceil(cols.max(1)) as f32 * TILE_H
+}
+
+/// Grid insertion slot at `(rel_x, rel_y)` inside the body, clamped to `0..=count`.
+pub fn slot_at(rel_x: f32, rel_y: f32, cols: usize, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let cols = cols.max(1);
+    let col = ((rel_x.max(0.0) / TILE_W).floor() as usize).min(cols - 1);
+    let row = (rel_y.max(0.0) / TILE_H).floor() as usize;
+    (row * cols + col).min(count)
+}
+
+/// Trim whitespace/quotes and trailing slashes (preserving drive roots such as `C:\`).
+pub fn normalize_path(path: &str) -> String {
+    let trimmed = path.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let stripped = trimmed.trim_end_matches(['\\', '/']);
+    if stripped.len() == 2 && stripped.as_bytes()[0].is_ascii_alphabetic() && stripped.as_bytes()[1] == b':' {
+        format!("{stripped}\\")
+    } else {
+        stripped.to_owned()
+    }
+}
+
+/// Short display label derived from a filesystem path, stripping `.lnk`/`.exe` when non-empty.
+pub fn path_label(path: &str) -> String {
+    let norm = normalize_path(path);
+    if norm.is_empty() {
+        return String::new();
+    }
+    if norm.len() == 3 && norm.as_bytes()[0].is_ascii_alphabetic() && norm.as_bytes()[1] == b':' {
+        return norm;
+    }
+    let name = norm.rsplit(['\\', '/']).next().unwrap_or(&norm);
+    let lower = name.to_ascii_lowercase();
+    for ext in [".lnk", ".exe"] {
+        if lower.ends_with(ext) && name.len() > ext.len() {
+            return name[..name.len() - ext.len()].to_owned();
+        }
+    }
+    name.to_owned()
+}
+
+fn item_matches(a: &DesktopItem, b: &DesktopItem) -> bool {
+    match (a, b) {
+        (DesktopItem::App { id: x }, DesktopItem::App { id: y }) => x.eq_ignore_ascii_case(y),
+        (DesktopItem::Path { path: x, .. }, DesktopItem::Path { path: y, .. }) => x.eq_ignore_ascii_case(y),
+        _ => false,
+    }
+}
+
+/// Add an app by id if non-empty and not already present (case-insensitive).
+pub fn add_app(items: &mut Vec<DesktopItem>, id: &str) -> bool {
+    let id = id.trim();
+    if id.is_empty() {
+        return false;
+    }
+    let cand = DesktopItem::App { id: id.to_owned() };
+    if items.iter().any(|existing| item_matches(existing, &cand)) {
+        return false;
+    }
+    items.push(cand);
+    true
+}
+
+/// Normalize and add filesystem paths, skipping empties and case-insensitive duplicates.
+pub fn add_paths(items: &mut Vec<DesktopItem>, paths: &[String]) -> usize {
+    let mut added = 0;
+    for raw in paths {
+        let norm = normalize_path(raw);
+        if norm.is_empty() {
+            continue;
+        }
+        let label = path_label(&norm);
+        let cand = DesktopItem::Path { path: norm, label };
+        if items.iter().any(|existing| item_matches(existing, &cand)) {
+            continue;
+        }
+        items.push(cand);
+        added += 1;
+    }
+    added
+}
+
+pub fn remove_item(items: &mut Vec<DesktopItem>, index: usize) -> Option<DesktopItem> {
+    (index < items.len()).then(|| items.remove(index))
+}
+
+/// Move an item from `from` to `to` within the same box.
+pub fn move_item_within(items: &mut Vec<DesktopItem>, from: usize, to: usize) -> bool {
+    if from >= items.len() {
+        return false;
+    }
+    let target = to.min(items.len() - 1);
+    if from == target {
+        return false;
+    }
+    let item = items.remove(from);
+    items.insert(target, item);
+    true
+}
+
+/// Move an item from `src[from]` into `dst` at `to`, rejecting out-of-bounds or duplicate targets.
+pub fn move_item_between(src: &mut Vec<DesktopItem>, from: usize, dst: &mut Vec<DesktopItem>, to: usize) -> bool {
+    if from >= src.len() {
+        return false;
+    }
+    if dst.iter().any(|existing| item_matches(existing, &src[from])) {
+        return false;
+    }
+    let item = src.remove(from);
+    let target = to.min(dst.len());
+    dst.insert(target, item);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_rounds_to_grid_or_integer_and_handles_nan() {
+        assert_eq!(snap(0.0, DEFAULT_SNAP), 0.0);
+        assert_eq!(snap(17.9, DEFAULT_SNAP), 12.0);
+        assert_eq!(snap(18.0, DEFAULT_SNAP), 24.0);
+        assert_eq!(snap(-19.0, DEFAULT_SNAP), -24.0);
+        assert_eq!(snap(17.4, 0.0), 17.0);
+        assert_eq!(snap(17.6, 1.0), 18.0);
+        assert_eq!(snap(f32::NAN, DEFAULT_SNAP), 0.0);
+        assert_eq!(snap(25.4, f32::INFINITY), 25.0);
+    }
+
+    #[test]
+    fn clamp_box_enforces_minimums_work_bounds_and_collapsed_height() {
+        let work = rect(0.0, 48.0, 1920.0, 1032.0);
+        let tiny = clamp_box(rect(-50.0, 10.0, 80.0, 60.0), work, false);
+        assert_eq!(tiny, rect(0.0, 48.0, MIN_W, MIN_H));
+
+        let collapsed = clamp_box(rect(1850.0, 1200.0, 300.0, 260.0), work, true);
+        assert_eq!(collapsed, rect(1620.0, 1080.0 - HEADER_H, 300.0, HEADER_H));
+
+        let huge = clamp_box(rect(100.0, 100.0, 3000.0, 2000.0), work, false);
+        assert_eq!(huge, work);
+
+        let bad = clamp_box(rect(f32::NAN, f32::INFINITY, f32::NAN, f32::NAN), work, false);
+        assert_eq!(bad, rect(0.0, 48.0, DEFAULT_W, DEFAULT_H));
+    }
+
+    #[test]
+    fn cascade_rect_staggers_on_same_monitor_and_ignores_others() {
+        let work = rect(0.0, 0.0, 1920.0, 1040.0);
+        let first = cascade_rect(&[], "mon-a", work);
+        assert_eq!(first, rect(32.0, 32.0, DEFAULT_W, DEFAULT_H));
+
+        let other_mon = DesktopBox { id: 1, monitor: "mon-b".into(), x: first.x, y: first.y, ..Default::default() };
+        assert_eq!(cascade_rect(&[other_mon], "mon-a", work), first);
+
+        let same_mon = DesktopBox { id: 2, monitor: "mon-a".into(), x: first.x, y: first.y, ..Default::default() };
+        let second = cascade_rect(&[same_mon], "mon-a", work);
+        assert_eq!(second, rect(32.0 + CASCADE_STEP, 32.0 + CASCADE_STEP, DEFAULT_W, DEFAULT_H));
+
+        // Wrapping within a compact work area stays clamped inside `work`.
+        let small = rect(0.0, 0.0, 420.0, 340.0);
+        let existing: Vec<_> = (0..6).map(|i| DesktopBox { id: i + 1, monitor: "mon-a".into(), x: 32.0 + i as f32 * CASCADE_STEP, y: 32.0 + i as f32 * CASCADE_STEP, ..Default::default() }).collect();
+        let wrapped = cascade_rect(&existing, "mon-a", small);
+        assert!(wrapped.x >= small.x && wrapped.y >= small.y && wrapped.right() <= small.right() && wrapped.bottom() <= small.bottom());
+    }
+
+    #[test]
+    fn grid_math_and_slot_at_cover_edges() {
+        assert_eq!(grid_cols(0.0), 2);
+        assert_eq!(grid_cols(184.0), 2);
+        assert_eq!(grid_cols(260.0), 3);
+        assert_eq!(grid_content_h(0, 3), 0.0);
+        assert_eq!(grid_content_h(1, 3), TILE_H);
+        assert_eq!(grid_content_h(4, 3), 2.0 * TILE_H);
+        assert_eq!(slot_at(10.0, 10.0, 3, 0), 0);
+        assert_eq!(slot_at(-5.0, -5.0, 3, 5), 0);
+        assert_eq!(slot_at(TILE_W * 1.5, TILE_H * 1.2, 3, 5), 4);
+        assert_eq!(slot_at(TILE_W * 10.0, TILE_H * 10.0, 3, 5), 5);
+    }
+
+    #[test]
+    fn item_crud_dedup_and_transfers() {
+        let mut a = vec![];
+        assert!(!add_app(&mut a, "  "));
+        assert!(add_app(&mut a, "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"));
+        assert!(!add_app(&mut a, "microsoft.windowsnotepad_8wekyb3d8bbwe!app"));
+
+        let added = add_paths(&mut a, &[" \"C:\\Tools\\App.EXE\" ".into(), r"c:\tools\app.exe".into(), r"D:\Shortcuts\Notes.lnk".into(), r"D:\Projects\Smooth\".into(), r"C:\".into(), "   ".into()]);
+        assert_eq!(added, 4);
+        assert_eq!(
+            a,
+            vec![
+                DesktopItem::App { id: "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".into() },
+                DesktopItem::Path { path: r"C:\Tools\App.EXE".into(), label: "App".into() },
+                DesktopItem::Path { path: r"D:\Shortcuts\Notes.lnk".into(), label: "Notes".into() },
+                DesktopItem::Path { path: r"D:\Projects\Smooth".into(), label: "Smooth".into() },
+                DesktopItem::Path { path: r"C:\".into(), label: r"C:\".into() },
+            ]
+        );
+
+        assert!(!move_item_within(&mut a, 99, 0));
+        assert!(!move_item_within(&mut a, 1, 1));
+        assert!(move_item_within(&mut a, 0, 2));
+        assert!(matches!(&a[2], DesktopItem::App { .. }));
+
+        let mut b = vec![DesktopItem::Path { path: r"c:\tools\app.exe".into(), label: "App".into() }];
+        assert!(!move_item_between(&mut a, 0, &mut b, 0), "duplicate path rejected");
+        assert!(move_item_between(&mut a, 1, &mut b, 99), "appends when target >= len");
+        assert_eq!(b.len(), 2);
+        assert_eq!(remove_item(&mut b, 99), None);
+        assert!(remove_item(&mut b, 1).is_some());
+    }
+
+    #[test]
+    fn desktop_cfg_repair_fixes_ids_dimensions_and_snap() {
+        let mut cfg = DesktopCfg {
+            snap: f32::NAN,
+            boxes: vec![
+                DesktopBox { id: 0, w: 10.0, h: 20.0, items: vec![DesktopItem::App { id: " ".into() }, DesktopItem::App { id: "a".into() }], ..Default::default() },
+                DesktopBox { id: 1, x: f32::INFINITY, y: f32::NAN, ..Default::default() },
+                DesktopBox { id: 1, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        cfg.repair();
+        assert_eq!(cfg.snap, DEFAULT_SNAP);
+        let ids: HashSet<u32> = cfg.boxes.iter().map(|b| b.id).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(!ids.contains(&0));
+        assert_eq!((cfg.boxes[0].w, cfg.boxes[0].h, cfg.boxes[0].items.len()), (MIN_W, MIN_H, 1));
+        assert_eq!((cfg.boxes[1].x, cfg.boxes[1].y), (40.0, 40.0));
+    }
+}

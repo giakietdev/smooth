@@ -333,6 +333,7 @@ pub struct Config {
     pub feeds: Feeds,
     pub ai: Ai,
     pub tools: Tools,
+    pub desktop: crate::desktop::DesktopCfg,
 }
 
 /// Something of Windows another program can stand in for.
@@ -1389,6 +1390,7 @@ impl Config {
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
             tools: section(&t, "tools"),
+            desktop: section(&t, "desktop"),
         };
         // Up to 0.6 there was one row, and at its end the button for the desktop went to the corner by itself.
         if t.get("bar").is_some_and(|b| b.get("right").is_none()) && c.bar.order.last() == Some(&Island::ShowDesktop) {
@@ -1442,6 +1444,7 @@ impl Config {
         self.home.remind_minutes = self.home.remind_minutes.clamp(0, 24 * 60);
         self.home.timers = self.home.timers.map(|m| m.clamp(1, 180));
         self.feeds.remember = self.feeds.remember.clamp(10, 1000);
+        self.desktop.repair();
     }
     /// The settings after somebody else changed the file. `None` while it is not whole: an editor may be halfway through, and a slip
     /// must not throw away what is in use.
@@ -1982,5 +1985,37 @@ mod tests {
             assert_eq!(["0", "35.4", "-3", "1000.0", "nan", "\"dark\""].map(of), [0.0, 35.0, 0.0, 100.0, 100.0, 100.0]);
         }
         assert_eq!(Config::parse("[look]\naccent = \"windows\"\n").look.accent, "windows");
+    }
+
+    #[test]
+    fn desktop_config_defaults_and_round_trips() {
+        use crate::desktop::{DesktopBox, DesktopCfg, DesktopItem, DEFAULT_SNAP, MIN_H, MIN_W};
+        let legacy = Config::parse("[bar]\nmagnify = false\n");
+        assert_eq!(legacy.desktop, DesktopCfg::default());
+        assert!(!legacy.desktop.enabled && !legacy.desktop.hidden && !legacy.desktop.locked && legacy.desktop.toggle_key && legacy.desktop.snap == DEFAULT_SNAP);
+
+        let mut c = Config::default();
+        c.desktop.enabled = true;
+        c.desktop.locked = true;
+        c.desktop.snap = 16.0;
+        c.desktop.boxes.push(DesktopBox {
+            id: 1,
+            title: "Work".into(),
+            monitor: r"\\?\DISPLAY#DEL0001".into(),
+            x: 48.0,
+            y: 60.0,
+            w: 320.0,
+            h: 280.0,
+            collapsed: false,
+            items: vec![DesktopItem::App { id: "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".into() }, DesktopItem::Path { path: r"C:\Tools\Notes.lnk".into(), label: "Notes".into() }],
+        });
+        let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert_eq!(saved.desktop, c.desktop);
+
+        let repaired = Config::parse("[desktop]\nsnap = 999\n[[desktop.boxes]]\nid = 0\ntitle = \"Small\"\nw = 50\nh = 40\n");
+        assert_eq!(repaired.desktop.snap, 48.0);
+        assert_eq!(repaired.desktop.boxes.len(), 1);
+        assert!(repaired.desktop.boxes[0].id > 0);
+        assert_eq!((repaired.desktop.boxes[0].w, repaired.desktop.boxes[0].h), (MIN_W, MIN_H));
     }
 }
