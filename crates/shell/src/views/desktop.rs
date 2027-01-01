@@ -136,17 +136,20 @@ pub fn body_box(ui: &mut Ui, id: u32) {
         s.alt = Act::Open(What::Menu(Menu::DesktopItem(id, idx)));
     }
     if let Some(slot) = drop_vis.filter(|d| d.target_box == id).and_then(|d| d.insert_slot) {
-        let (bar_x, bar_y) = if slot < b.items.len() {
-            let r = slot / cols;
-            let c = slot % cols;
-            (area.x + c as f32 * cell_w + 1.0, area.y + r as f32 * TILE_H + 8.0)
-        } else {
-            let last = b.items.len() - 1;
-            let r = last / cols;
-            let c = last % cols;
-            (area.x + (c + 1) as f32 * cell_w - 4.0, area.y + r as f32 * TILE_H + 8.0)
-        };
-        ui.p.fill(rect(bar_x, bar_y, 3.0, TILE_H - 16.0), 1.5, ui.c.accent);
+        let noop = dragging.is_some_and(|(sb, si)| sb == id && (slot == si || slot == si + 1));
+        if !noop {
+            let (bar_x, bar_y) = if slot < b.items.len() {
+                let r = slot / cols;
+                let c = slot % cols;
+                (area.x + c as f32 * cell_w + 1.0, area.y + r as f32 * TILE_H + 8.0)
+            } else {
+                let last = b.items.len() - 1;
+                let r = last / cols;
+                let c = last % cols;
+                (area.x + (c + 1) as f32 * cell_w - 4.0, area.y + r as f32 * TILE_H + 8.0)
+            };
+            ui.p.fill(rect(bar_x, bar_y, 3.0, TILE_H - 16.0), 1.5, ui.c.accent);
+        }
     }
 }
 

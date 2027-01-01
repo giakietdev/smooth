@@ -270,6 +270,22 @@ pub fn move_item_within(items: &mut Vec<DesktopItem>, from: usize, to: usize) ->
     true
 }
 
+/// Move an item from `from` into visual insertion gap `slot` (`0..=items.len()`) within the same box.
+/// Matches the insertion bar drawn to the left of `slot` (or right of the last item when `slot == items.len()`).
+pub fn move_item_to_slot(items: &mut Vec<DesktopItem>, from: usize, slot: usize) -> bool {
+    if from >= items.len() {
+        return false;
+    }
+    let slot = slot.min(items.len());
+    if slot == from || slot == from + 1 {
+        return false;
+    }
+    let item = items.remove(from);
+    let target = if from < slot { slot - 1 } else { slot };
+    items.insert(target, item);
+    true
+}
+
 /// Move an item from `src[from]` into `dst` at `to`, rejecting out-of-bounds or duplicate targets.
 pub fn move_item_between(src: &mut Vec<DesktopItem>, from: usize, dst: &mut Vec<DesktopItem>, to: usize) -> bool {
     if from >= src.len() {
@@ -390,6 +406,16 @@ mod tests {
         assert!(!move_item_within(&mut a, 1, 1));
         assert!(move_item_within(&mut a, 0, 2));
         assert!(matches!(&a[2], DesktopItem::App { .. }));
+
+        let mut slots = vec![DesktopItem::App { id: "a".into() }, DesktopItem::App { id: "b".into() }, DesktopItem::App { id: "c".into() }];
+        assert!(!move_item_to_slot(&mut slots, 0, 0), "before self is no-op");
+        assert!(!move_item_to_slot(&mut slots, 0, 1), "after self is no-op");
+        assert!(move_item_to_slot(&mut slots, 0, 2), "before c lands between b and c");
+        assert_eq!(slots, vec![DesktopItem::App { id: "b".into() }, DesktopItem::App { id: "a".into() }, DesktopItem::App { id: "c".into() }]);
+        assert!(move_item_to_slot(&mut slots, 0, 3), "end slot moves b after c");
+        assert_eq!(slots, vec![DesktopItem::App { id: "a".into() }, DesktopItem::App { id: "c".into() }, DesktopItem::App { id: "b".into() }]);
+        assert!(move_item_to_slot(&mut slots, 2, 0), "backward drag to 0 moves b to front");
+        assert_eq!(slots, vec![DesktopItem::App { id: "b".into() }, DesktopItem::App { id: "a".into() }, DesktopItem::App { id: "c".into() }]);
 
         let mut b = vec![DesktopItem::Path { path: r"c:\tools\app.exe".into(), label: "App".into() }];
         assert!(!move_item_between(&mut a, 0, &mut b, 0), "duplicate path rejected");

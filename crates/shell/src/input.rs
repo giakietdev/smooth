@@ -778,6 +778,9 @@ impl App {
             if self.shown.menu.is_some() {
                 self.leave_menu();
             }
+            if self.shown.panel.is_some() && !self.panel().is_some_and(crate::overlay::in_the_middle) {
+                self.close(false);
+            }
             let (x, y) = self.desks[dn].desktop_point(sx, sy);
             self.desk_point(dn, Some((x, y)));
             if button == Button::Left {
@@ -1014,7 +1017,7 @@ impl App {
                                 if let Some(slot) = insert_slot {
                                     self.set(|c| {
                                         if let Some(b) = c.desktop.boxes.iter_mut().find(|b| b.id == src_box) {
-                                            smooth_core::desktop::move_item_within(&mut b.items, src_idx, slot);
+                                            smooth_core::desktop::move_item_to_slot(&mut b.items, src_idx, slot);
                                         }
                                     });
                                 }
