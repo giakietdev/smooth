@@ -50,6 +50,8 @@ pub enum Key {
     Lock(bool, bool),
     /// A shortcut that belongs to Windows, but Windows did not get to see it. With Shift?
     Native(u16, bool),
+    /// Win+Shift+D: show or hide desktop glass boxes.
+    DeskBoxes,
 }
 
 /// Handle standalone Win while leaving Win combinations to Windows.
@@ -64,6 +66,8 @@ pub static VOLUME: AtomicBool = AtomicBool::new(false);
 pub static CLIPS: AtomicBool = AtomicBool::new(false);
 pub static SEARCH: AtomicBool = AtomicBool::new(false);
 pub static NOTES: AtomicBool = AtomicBool::new(false);
+/// Win+Shift+D toggles desktop glass boxes.
+pub static DESK_BOXES: AtomicBool = AtomicBool::new(false);
 /// Whether anybody wants to know of `Key::Language`: 1 for another language, 2 also for another way to write the same one.
 pub static LANGUAGE: AtomicU8 = AtomicU8::new(0);
 /// Whether anybody wants to know of `Key::Lock`.
@@ -179,6 +183,7 @@ struct On {
     clips: bool,
     search: bool,
     notes: bool,
+    desk_boxes: bool,
     switching: bool,
     /// This is the key above Tab, and Alt with it is ours. What it types depends on the keyboard.
     above_tab: bool,
@@ -428,6 +433,7 @@ impl Machine {
             }
             if !self.alt && !ctrl {
                 let k = match vk {
+                    0x44 if on.desk_boxes && self.shift => Some(Key::DeskBoxes),
                     0x56 if on.clips && !self.shift => Some(Key::Clips),
                     _ if !on.win => None,
                     0x31..=0x39 => Some(Key::App(vk as usize - 0x31, self.shift)),
@@ -674,6 +680,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     clips: CLIPS.load(Relaxed),
                     search: SEARCH.load(Relaxed),
                     notes: NOTES.load(Relaxed),
+                    desk_boxes: DESK_BOXES.load(Relaxed),
                     switching: SWITCHING.load(Relaxed),
                     // By its place on the keyboard (`VK_PACKET` carries a UTF-16 unit in `scanCode`, not a hardware scan code).
                     above_tab: k.vkCode != VK_PACKET.0 as u32 && k.scanCode == 0x29 && !k.flags.contains(LLKHF_EXTENDED) && SAME_APP.load(Relaxed),
@@ -805,8 +812,21 @@ pub fn stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const ALL: On =
-        On { win_only: false, win: true, their_start: false, alt_tab: true, volume: true, clips: true, search: true, notes: true, switching: false, above_tab: false, deaf: false, locked: false };
+    const ALL: On = On {
+        win_only: false,
+        win: true,
+        their_start: false,
+        alt_tab: true,
+        volume: true,
+        clips: true,
+        search: true,
+        notes: true,
+        desk_boxes: true,
+        switching: false,
+        above_tab: false,
+        deaf: false,
+        locked: false,
+    };
     fn run(m: &mut Machine, on: &On, keys: &[(u16, bool)]) -> Vec<Verdict> {
         keys.iter().map(|k| m.step(k.0, k.1, on, 0, false)).collect()
     }
@@ -1651,5 +1671,37 @@ mod tests {
             }
         }
         assert_eq!(type_keys(Order::NoRemap, &chord(&[LWIN])), (vec![Key::Win], 0));
+    }
+
+    #[test]
+    fn win_shift_d_toggles_desktop_boxes_and_leaves_win_d_alone() {
+        const SHIFT: u16 = VK_LSHIFT.0;
+        const CTRL: u16 = VK_LCONTROL.0;
+        const D: u16 = 0x44;
+
+        // Enabled with both win=true and win=false: swallows D, emits DeskBoxes once, masks Win release.
+        for win in [true, false] {
+            let on = On { win, desk_boxes: true, ..ALL };
+            let v = run(&mut Machine::default(), &on, &[(LWIN, true), (SHIFT, true), (D, true), (D, true), (D, false), (SHIFT, false), (LWIN, false)]);
+            assert_eq!((v[2].swallow, v[2].mask, v[2].key), (true, true, Some(Key::DeskBoxes)), "win={win}");
+            assert_eq!((v[3].swallow, v[3].key), (true, None), "repeat must not re-fire");
+            assert!(v[4].swallow && v[4].key.is_none());
+            assert_eq!((v[6].mask, v[6].key), (true, None), "Win release must not open Start");
+        }
+
+        // Disabled: does not swallow or emit.
+        let off = On { desk_boxes: false, ..ALL };
+        let v = run(&mut Machine::default(), &off, &[(LWIN, true), (SHIFT, true), (D, true), (D, false), (SHIFT, false), (LWIN, false)]);
+        assert!(v.iter().all(|x| !x.swallow && x.key.is_none()));
+
+        // Plain Win+D (no Shift) must stay with Windows even when desk_boxes is enabled.
+        let v = run(&mut Machine::default(), &ALL, &[(LWIN, true), (D, true), (D, false), (LWIN, false)]);
+        assert!(v.iter().all(|x| !x.swallow && x.key.is_none()));
+
+        // Win+Ctrl+Shift+D and Win+Alt+Shift+D must not fire DeskBoxes.
+        for extra in [CTRL, ALT] {
+            let v = run(&mut Machine::default(), &ALL, &[(LWIN, true), (extra, true), (SHIFT, true), (D, true), (D, false), (SHIFT, false), (extra, false), (LWIN, false)]);
+            assert!(v.iter().all(|x| x.key != Some(Key::DeskBoxes)), "extra={extra:#x}");
+        }
     }
 }

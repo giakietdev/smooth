@@ -890,6 +890,92 @@ pub fn desktop_shown(q: Rect) -> bool {
     }
 }
 
+/// Target Z-order placement for Smooth's desktop-layer windows (always non-topmost).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeskZOrder {
+    /// Insert immediately after `w` (below the lowest normal window, i.e. directly above `desktop_host`).
+    Above(isize),
+    /// `desktop_host` is at the top of the non-topmost band (e.g. during `Win + D`); place at `HWND_NOTOPMOST`.
+    TopOfNormal,
+    /// Desktop host could not be located; keep at `HWND_BOTTOM`.
+    Bottom,
+}
+
+/// Pure Z-order decision given whether a desktop host exists and the first non-skipped visible window
+/// above it (`(hwnd, is_topmost)`).
+pub fn plan_desktop_zorder(host_exists: bool, prev_non_ours: Option<(isize, bool)>) -> DeskZOrder {
+    if !host_exists {
+        return DeskZOrder::Bottom;
+    }
+    match prev_non_ours {
+        Some((w, false)) if w != 0 => DeskZOrder::Above(w),
+        _ => DeskZOrder::TopOfNormal,
+    }
+}
+
+/// Locate the visible `Progman` or `WorkerW` window hosting `SHELLDLL_DefView` (falling back to `Progman`).
+pub fn desktop_host() -> isize {
+    unsafe {
+        let progman = FindWindowW(w!("Progman"), None).ok().filter(|h| !h.is_invalid());
+        if let Some(p) = progman {
+            if IsWindowVisible(p).as_bool() && FindWindowExW(Some(p), None, w!("SHELLDLL_DefView"), None).is_ok() {
+                return id(p);
+            }
+        }
+        let mut after = None;
+        let mut seen = HashSet::new();
+        for _ in 0..128 {
+            let Ok(w) = FindWindowExW(None, after, w!("WorkerW"), None) else { break };
+            if w.is_invalid() || !seen.insert(id(w)) {
+                break;
+            }
+            if IsWindowVisible(w).as_bool() && FindWindowExW(Some(w), None, w!("SHELLDLL_DefView"), None).is_ok() {
+                return id(w);
+            }
+            after = Some(w);
+        }
+        progman.map_or(0, id)
+    }
+}
+
+/// Walk upward (`GW_HWNDPREV`, up to 256 steps) from `desktop_host()` to compute where desktop-layer
+/// windows should sit in Z-order, skipping hidden/cloaked windows, `skip` handles, and our own process.
+pub fn desktop_zorder_anchor(skip: &[isize]) -> DeskZOrder {
+    let host = desktop_host();
+    if host == 0 {
+        return plan_desktop_zorder(false, None);
+    }
+    unsafe {
+        let me = GetCurrentProcessId();
+        let mut cur = hwnd(host);
+        let mut seen = HashSet::new();
+        seen.insert(host);
+        for _ in 0..256 {
+            let Ok(w) = GetWindow(cur, GW_HWNDPREV) else { break };
+            let wid = id(w);
+            if w.is_invalid() || !seen.insert(wid) {
+                break;
+            }
+            cur = w;
+            if skip.contains(&wid) || pid(w) == me || !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool() || cloaked(w) {
+                continue;
+            }
+            if matches!(class(w).as_str(), "Progman" | "WorkerW") {
+                continue;
+            }
+            let topmost = WINDOW_EX_STYLE(GetWindowLongW(w, GWL_EXSTYLE) as u32).contains(WS_EX_TOPMOST);
+            if !topmost {
+                let mut r = RECT::default();
+                if GetWindowRect(w, &mut r).is_err() || r.right <= r.left || r.bottom <= r.top {
+                    continue;
+                }
+            }
+            return plan_desktop_zorder(true, Some((wid, topmost)));
+        }
+        plan_desktop_zorder(true, None)
+    }
+}
+
 /// The monitor a window covers completely, taskbar area included.
 pub fn fullscreen(h: isize) -> Option<isize> {
     unsafe {
@@ -1775,5 +1861,14 @@ mod tests {
             },
         );
         assert!(recovered && created == 2 && *slot.borrow() == Some(2));
+    }
+    #[test]
+    fn plan_desktop_zorder_covers_normal_show_desktop_and_no_host() {
+        assert_eq!(plan_desktop_zorder(false, None), DeskZOrder::Bottom);
+        assert_eq!(plan_desktop_zorder(false, Some((42, false))), DeskZOrder::Bottom);
+        assert_eq!(plan_desktop_zorder(true, Some((1234, false))), DeskZOrder::Above(1234));
+        assert_eq!(plan_desktop_zorder(true, Some((0, false))), DeskZOrder::TopOfNormal);
+        assert_eq!(plan_desktop_zorder(true, Some((5678, true))), DeskZOrder::TopOfNormal);
+        assert_eq!(plan_desktop_zorder(true, None), DeskZOrder::TopOfNormal);
     }
 }
