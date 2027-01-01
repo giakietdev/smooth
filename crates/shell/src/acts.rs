@@ -160,7 +160,8 @@ impl App {
                         }
                     }
                 }
-                self.open_menu(What::Menu(m), at.monitor, point.0, point.1)
+                let (menu_mon, point) = if self.screen(at.monitor).is_some() { (at.monitor, point) } else { (self.st.main, (0.0, 0.0)) };
+                self.open_menu(What::Menu(m), menu_mon, point.0, point.1)
             }
             // It must not take the keyboard from whatever the screenshot is for.
             Act::Open(What::Shot) => self.open_soft(What::Shot, at.monitor, at.from),

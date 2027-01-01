@@ -7,14 +7,14 @@ pub const DEFAULT_SNAP: f32 = 12.0;
 pub const DEFAULT_OPACITY: f32 = 0.34;
 pub const MIN_OPACITY: f32 = 0.10;
 pub const MAX_OPACITY: f32 = 0.85;
-pub const HEADER_H: f32 = 38.0;
-pub const MIN_W: f32 = 204.0;
-pub const MIN_H: f32 = 148.0;
-pub const TILE_W: f32 = 84.0;
-pub const TILE_H: f32 = 88.0;
-pub const DEFAULT_W: f32 = 300.0;
-pub const DEFAULT_H: f32 = 260.0;
-pub const BODY_PAD: f32 = 10.0;
+pub const HEADER_H: f32 = 42.0;
+pub const MIN_W: f32 = 216.0;
+pub const MIN_H: f32 = 168.0;
+pub const TILE_W: f32 = 88.0;
+pub const TILE_H: f32 = 92.0;
+pub const DEFAULT_W: f32 = 312.0;
+pub const DEFAULT_H: f32 = 264.0;
+pub const BODY_PAD: f32 = 12.0;
 pub const CASCADE_STEP: f32 = 28.0;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -377,7 +377,7 @@ mod tests {
     fn grid_math_and_slot_at_cover_edges() {
         assert_eq!(grid_cols(0.0), 2);
         assert_eq!(grid_cols(184.0), 2);
-        assert_eq!(grid_cols(260.0), 3);
+        assert_eq!(grid_cols(270.0), 3);
         assert_eq!(grid_content_h(0, 3), 0.0);
         assert_eq!(grid_content_h(1, 3), TILE_H);
         assert_eq!(grid_content_h(4, 3), 2.0 * TILE_H);

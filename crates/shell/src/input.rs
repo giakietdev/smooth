@@ -422,7 +422,7 @@ impl App {
         });
         if let Some(b) = icon {
             for d in &mut self.desks {
-                let _ = d.hold(self.motion, &b, (36.0, 36.0), (sx, sy));
+                let _ = d.hold(self.motion, &b, (40.0, 40.0), (sx, sy));
             }
         }
         let target = self.desks.iter().find(|d| (d.m.x..d.m.x + d.m.w).contains(&sx) && (d.m.y..d.m.y + d.m.h).contains(&sy)).and_then(|d| {

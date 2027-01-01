@@ -47,52 +47,101 @@ pub fn size(st: &State, id: u32) -> (f32, f32) {
     }
 }
 
+fn header_btn(ui: &mut Ui, r: smooth_core::Rect, glyph: char, tip: &str, act: Act) {
+    if ui.c.edge.is_none() {
+        ui.p.fill(r, r.h / 2.0, ui.c.text.alpha(if ui.c.dark { 0.06 } else { 0.045 }));
+    }
+    ui.p.icon(glyph, r, 13.0, ui.c.dim);
+    let s = ui.spot(r, tip, r.h / 2.0, act);
+    s.tip = Some(tip.into());
+}
+
 pub fn draw_box(ui: &mut Ui, id: u32) {
     let Some(b) = ui.st.cfg.desktop.boxes.iter().find(|b| b.id == id) else { return };
+    let accent = ui.c.accent;
     let mut a = ui.p.area();
     let head = a.cut_top(HEADER_H);
 
-    let mut controls = head.inset(6.0, 0.0);
-    let col_r = controls.cut_right(28.0).center(26.0, 26.0);
+    let mut controls = head.inset(10.0, 0.0);
+    let more_r = controls.cut_right(26.0).center(24.0, 24.0);
+    header_btn(ui, more_r, g::MORE, desk_text("More options", "Tùy chọn khác"), Act::Open(What::Menu(Menu::DesktopBox(id))));
+    controls.cut_right(4.0);
+    let col_r = controls.cut_right(26.0).center(24.0, 24.0);
     let (gl, tip) = if b.collapsed { (g::DOWN, desk_text("Expand", "Mở rộng")) } else { (g::UP, desk_text("Collapse", "Thu gọn")) };
-    ui.icon_button(col_r, gl, tip, Act::DesktopToggleCollapse(id));
-    let add_r = controls.cut_right(28.0).center(26.0, 26.0);
-    ui.icon_button(add_r, g::ADD, desk_text("Add apps", "Thêm ứng dụng"), Act::DesktopOpenPicker(id));
+    header_btn(ui, col_r, gl, tip, Act::DesktopToggleCollapse(id));
+    controls.cut_right(4.0);
+    let add_r = controls.cut_right(26.0).center(24.0, 24.0);
+    header_btn(ui, add_r, g::ADD, desk_text("Add apps", "Thêm ứng dụng"), Act::DesktopOpenPicker(id));
     if ui.st.cfg.desktop.locked {
-        let lock_r = controls.cut_right(24.0).center(22.0, 22.0);
-        ui.p.icon(g::LOCK, lock_r, 12.0, ui.c.dim);
-        ui.spot(lock_r, desk_text("Unlock box positions", "Mở khóa vị trí khung"), lock_r.h / 2.0, Act::DesktopToggleLock).tip = Some(desk_text("Unlock box positions", "Mở khóa vị trí khung").into());
+        controls.cut_right(4.0);
+        let lock_r = controls.cut_right(22.0).center(22.0, 22.0);
+        header_btn(ui, lock_r, g::LOCK, desk_text("Unlock box positions", "Mở khóa vị trí khung"), Act::DesktopToggleLock);
     }
 
+    let pill_r = controls.cut_left(24.0).center(24.0, 24.0);
+    if ui.c.edge.is_some() {
+        ui.plate(pill_r, 7.0, ui.c.card);
+    } else {
+        ui.p.fill(pill_r, 7.0, accent.alpha(if ui.c.dark { 0.18 } else { 0.14 }));
+    }
+    ui.p.icon(g::FOLDER, pill_r, 13.0, accent);
     controls.cut_left(8.0);
-    controls.cut_right(4.0);
+    controls.cut_right(6.0);
+
     let title = if b.title.trim().is_empty() { desk_text("Desktop", "Màn hình nền") } else { b.title.as_str() };
-    ui.text(title, controls, 13.5, 600, ui.c.text);
+    let count = b.items.len();
+    if count > 0 {
+        let badge_text = count.to_string();
+        let badge_w = (ui.p.measure(&badge_text, 10.5, 600).ceil() + 12.0).max(20.0);
+        let title_w = ui.p.measure(title, 13.5, 600).ceil().min((controls.w - badge_w - 8.0).max(24.0));
+        let title_r = controls.cut_left(title_w);
+        ui.text(title, title_r, 13.5, 600, ui.c.text);
+        if controls.w >= badge_w + 6.0 {
+            controls.cut_left(6.0);
+            let badge_r = controls.cut_left(badge_w).center(badge_w, 18.0);
+            if ui.c.edge.is_some() {
+                ui.plate(badge_r, 9.0, ui.c.card);
+            } else {
+                ui.p.fill(badge_r, 9.0, ui.c.track);
+            }
+            ui.center(&badge_text, badge_r, 10.5, 600, ui.c.dim);
+        }
+    } else {
+        ui.text(title, controls, 13.5, 600, ui.c.text);
+    }
 
     let drop_vis = ui.st.desk_drop.as_ref().filter(|d| d.target_box == id);
     if drop_vis.is_some() {
         let full = ui.p.area();
         let rad = crate::views::radius(ui.st, &What::DesktopBox(id), (full.w, full.h));
-        ui.p.stroke(full.inset(1.0, 1.0), (rad - 1.0).max(0.0), 2.0, ui.c.accent);
+        ui.p.stroke(full.inset(1.0, 1.0), (rad - 1.0).max(0.0), 2.0, accent);
     }
 
     if b.collapsed {
         return;
     }
 
-    ui.p.fill(rect(a.x + 12.0, head.bottom() - 1.0, (a.w - 24.0).max(0.0), 1.0), 0.5, ui.c.line);
     if !ui.st.cfg.desktop.locked {
         let full = ui.p.area();
-        for (dx, dy) in [(5.0, 5.0), (9.0, 5.0), (5.0, 9.0)] {
-            ui.p.circle(full.right() - dx, full.bottom() - dy, 1.2, ui.c.faint);
+        let grip_col = if ui.c.edge.is_some() { ui.c.faint } else { ui.c.faint.alpha(ui.c.faint.a * 0.72) };
+        for (dx, dy) in [(6.0, 6.0), (10.5, 6.0), (6.0, 10.5)] {
+            ui.p.circle(full.right() - dx, full.bottom() - dy, 1.1, grip_col);
         }
     }
     let body = a.inset(BODY_PAD, BODY_PAD);
     if b.items.is_empty() {
         if drop_vis.and_then(|d| d.insert_slot).is_some() {
-            ui.p.fill(rect(body.x + 2.0, body.y + 8.0, 3.0, TILE_H - 16.0), 1.5, ui.c.accent);
+            ui.p.fill(rect(body.x + 2.0, body.y + 8.0, 3.0, TILE_H - 16.0), 1.5, accent);
         }
-        ui.center(desk_text("Drop files here or click + to add", "Kéo thả file hoặc bấm + để thêm"), body, 12.5, 400, ui.c.dim);
+        let cluster = body.center(body.w, 60.0);
+        let icon_box = rect(cluster.cx() - 18.0, cluster.y, 36.0, 36.0);
+        if ui.c.edge.is_some() {
+            ui.plate(icon_box, 10.0, ui.c.card);
+        } else {
+            ui.p.fill(icon_box, 10.0, ui.c.text.alpha(if ui.c.dark { 0.055 } else { 0.045 }));
+        }
+        ui.p.icon(g::ADD, icon_box, 16.0, ui.c.faint);
+        ui.center(desk_text("Drop files here or click + to add", "Kéo thả tệp hoặc bấm + để thêm"), rect(cluster.x, icon_box.bottom() + 6.0, cluster.w, 18.0), 12.0, 400, ui.c.dim);
         return;
     }
     let cols = grid_cols(body.w);
@@ -105,6 +154,7 @@ pub fn body_box(ui: &mut Ui, id: u32) {
     if b.items.is_empty() {
         return;
     }
+    let accent = ui.c.accent;
     let area = ui.p.area();
     let cols = grid_cols(area.w);
     let cell_w = area.w / cols as f32;
@@ -120,17 +170,23 @@ pub fn body_box(ui: &mut Ui, id: u32) {
         if dragging == Some((id, idx)) {
             ui.p.stroke(cell.inset(4.0, 4.0), 10.0, 1.0, ui.c.faint);
         }
-        let icon_r = rect(cell.cx() - 18.0, cell.y + 10.0, 36.0, 36.0);
-        let label_r = rect(cell.x + 4.0, cell.y + 52.0, (cell.w - 8.0).max(1.0), 30.0);
-        let (icon, name) = match item {
-            DesktopItem::App { id: app_id } => (IconRef::App(app_id.clone()), ui.st.app_name(app_id)),
+        let icon_r = rect(cell.cx() - 20.0, cell.y + 8.0, 40.0, 40.0);
+        let label_r = rect(cell.x + 4.0, cell.y + 57.0, (cell.w - 8.0).max(1.0), 26.0);
+        let (icon, name, running) = match item {
+            DesktopItem::App { id: app_id } => {
+                let is_running = ui.st.tasks.iter().any(|t| t.id.eq_ignore_ascii_case(app_id) && !t.windows.is_empty());
+                (IconRef::App(app_id.clone()), ui.st.app_name(app_id), is_running)
+            }
             DesktopItem::Path { path, label } => {
                 let shown = if label.is_empty() { path_label(path) } else { label.clone() };
-                (IconRef::File(path.clone()), shown)
+                (IconRef::File(path.clone()), shown, false)
             }
         };
         ui.picture(&icon, icon_r);
-        ui.center(&name, label_r, 11.5, 400, if dragging == Some((id, idx)) { ui.c.faint } else { ui.c.text });
+        if running {
+            ui.p.fill(rect(cell.cx() - 6.0, icon_r.bottom() + 3.5, 12.0, 3.0), 1.5, accent);
+        }
+        ui.center(&name, label_r, 11.5, 500, if dragging == Some((id, idx)) { ui.c.faint } else { ui.c.text });
         let s = ui.spot(cell.inset(2.0, 2.0), &name, 10.0, Act::DesktopOpenItem(id, idx));
         s.tip = Some(name.clone());
         s.alt = Act::Open(What::Menu(Menu::DesktopItem(id, idx)));
@@ -148,7 +204,7 @@ pub fn body_box(ui: &mut Ui, id: u32) {
                 let c = last % cols;
                 (area.x + (c + 1) as f32 * cell_w - 4.0, area.y + r as f32 * TILE_H + 8.0)
             };
-            ui.p.fill(rect(bar_x, bar_y, 3.0, TILE_H - 16.0), 1.5, ui.c.accent);
+            ui.p.fill(rect(bar_x, bar_y, 3.0, TILE_H - 16.0), 1.5, accent);
         }
     }
 }
