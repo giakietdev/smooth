@@ -902,15 +902,23 @@ pub enum DeskZOrder {
     Bottom,
 }
 
-/// Pure Z-order decision given whether a desktop host exists and the first non-skipped visible window
-/// above it (`(hwnd, is_topmost)`).
-pub fn plan_desktop_zorder(host_exists: bool, prev_non_ours: Option<(isize, bool)>) -> DeskZOrder {
+/// Pure Z-order decision given whether a desktop host exists, the first visible non-skipped window
+/// above it (`(hwnd, is_topmost)`), and the first non-topmost sibling above `desktop_host` (even if
+/// hidden, such as `Progman`'s own `Default IME` window).
+///
+/// On Windows 11 Build `26300`, `SetWindowPos(h, HWND_TOP, SWP_NOACTIVATE)` is a silent no-op while
+/// `Progman` is raised for Show Desktop (`Win + D`), whereas inserting after a verified non-topmost
+/// `GW_HWNDPREV(Progman)` raises desktop boxes above `Progman` without ever adding `WS_EX_TOPMOST`.
+pub fn plan_desktop_zorder(host_exists: bool, prev_non_ours: Option<(isize, bool)>, fallback_prev_non_topmost: Option<isize>) -> DeskZOrder {
     if !host_exists {
         return DeskZOrder::Bottom;
     }
     match prev_non_ours {
         Some((w, false)) if w != 0 => DeskZOrder::Above(w),
-        _ => DeskZOrder::TopOfNormal,
+        _ => match fallback_prev_non_topmost {
+            Some(w) if w != 0 => DeskZOrder::Above(w),
+            _ => DeskZOrder::TopOfNormal,
+        },
     }
 }
 
@@ -952,13 +960,14 @@ fn is_desktop_chrome_class(class: &str) -> bool {
 pub fn desktop_zorder_anchor(skip: &[isize]) -> DeskZOrder {
     let host = desktop_host();
     if host == 0 {
-        return plan_desktop_zorder(false, None);
+        return plan_desktop_zorder(false, None, None);
     }
     unsafe {
         let me = GetCurrentProcessId();
         let mut cur = hwnd(host);
         let mut seen = HashSet::new();
         seen.insert(host);
+        let mut first_non_topmost_prev = None;
         for _ in 0..4096 {
             let Ok(w) = GetWindow(cur, GW_HWNDPREV) else { break };
             let wid = id(w);
@@ -966,22 +975,31 @@ pub fn desktop_zorder_anchor(skip: &[isize]) -> DeskZOrder {
                 break;
             }
             cur = w;
-            if skip.contains(&wid) || pid(w) == me || !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool() || cloaked(w) {
+            if skip.contains(&wid) || pid(w) == me {
+                continue;
+            }
+            let topmost = WINDOW_EX_STYLE(GetWindowLongW(w, GWL_EXSTYLE) as u32).contains(WS_EX_TOPMOST);
+            // Capture the immediate non-topmost sibling above `host` (even if hidden, e.g. Progman's
+            // `Default IME`) so Show Desktop can place boxes directly above `host` without `WS_EX_TOPMOST`
+            // and without hitting Windows 11 Build 26300's silent `HWND_TOP` no-op.
+            if !topmost && first_non_topmost_prev.is_none() {
+                first_non_topmost_prev = Some(wid);
+            }
+            if !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool() || cloaked(w) {
                 continue;
             }
             if is_desktop_chrome_class(&class(w)) {
                 continue;
             }
-            let topmost = WINDOW_EX_STYLE(GetWindowLongW(w, GWL_EXSTYLE) as u32).contains(WS_EX_TOPMOST);
             if !topmost {
                 let mut r = RECT::default();
                 if GetWindowRect(w, &mut r).is_err() || r.right <= r.left || r.bottom <= r.top {
                     continue;
                 }
             }
-            return plan_desktop_zorder(true, Some((wid, topmost)));
+            return plan_desktop_zorder(true, Some((wid, topmost)), first_non_topmost_prev);
         }
-        plan_desktop_zorder(true, None)
+        plan_desktop_zorder(true, None, first_non_topmost_prev)
     }
 }
 
@@ -1873,12 +1891,16 @@ mod tests {
     }
     #[test]
     fn plan_desktop_zorder_covers_normal_show_desktop_and_no_host() {
-        assert_eq!(plan_desktop_zorder(false, None), DeskZOrder::Bottom);
-        assert_eq!(plan_desktop_zorder(false, Some((42, false))), DeskZOrder::Bottom);
-        assert_eq!(plan_desktop_zorder(true, Some((1234, false))), DeskZOrder::Above(1234));
-        assert_eq!(plan_desktop_zorder(true, Some((0, false))), DeskZOrder::TopOfNormal);
-        assert_eq!(plan_desktop_zorder(true, Some((5678, true))), DeskZOrder::TopOfNormal);
-        assert_eq!(plan_desktop_zorder(true, None), DeskZOrder::TopOfNormal);
+        assert_eq!(plan_desktop_zorder(false, None, None), DeskZOrder::Bottom);
+        assert_eq!(plan_desktop_zorder(false, Some((42, false)), Some(99)), DeskZOrder::Bottom);
+        assert_eq!(plan_desktop_zorder(true, Some((1234, false)), Some(99)), DeskZOrder::Above(1234));
+        assert_eq!(plan_desktop_zorder(true, Some((0, false)), None), DeskZOrder::TopOfNormal);
+        assert_eq!(plan_desktop_zorder(true, Some((5678, true)), None), DeskZOrder::TopOfNormal);
+        assert_eq!(plan_desktop_zorder(true, None, None), DeskZOrder::TopOfNormal);
+        // Show Desktop (only topmost above Progman, or top of Z-order): prefer immediate non-topmost sibling.
+        assert_eq!(plan_desktop_zorder(true, Some((5678, true)), Some(999)), DeskZOrder::Above(999));
+        assert_eq!(plan_desktop_zorder(true, None, Some(999)), DeskZOrder::Above(999));
+        assert_eq!(plan_desktop_zorder(true, Some((5678, true)), Some(0)), DeskZOrder::TopOfNormal);
     }
     #[test]
     fn desktop_chrome_classes_exclude_taskbars_and_shell_hosts() {

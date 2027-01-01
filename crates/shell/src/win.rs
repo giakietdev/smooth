@@ -628,9 +628,10 @@ pub fn desktop_pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
 }
 /// Reposition desktop-layer `input` and `show` windows according to `anchor` while briefly permitting
 /// Z-order changes through the `WM_WINDOWPOSCHANGING` guard.
-/// Note: `HWND_TOP` on a non-topmost window raises it to the top of the non-topmost band (above
-/// `Progman` during `Win + D`, still below all `WS_EX_TOPMOST` windows) without ever adding
-/// `WS_EX_TOPMOST`. (`HWND_NOTOPMOST` is a Win32 no-op on windows that are already non-topmost.)
+/// Note: `Above(w)` inserts directly after a verified non-topmost anchor (either the lowest visible
+/// normal app or, during Show Desktop on Windows 11 Build 26300, the immediate non-topmost sibling
+/// above `desktop_host`). If `Above(w)` fails because `w` vanished between scan and placement, fall
+/// back to `HWND_TOP` (top of the non-topmost band) without ever adding `WS_EX_TOPMOST`.
 pub fn place_desktop_zorder(show: isize, input: isize, anchor: smooth_platform::wins::DeskZOrder) {
     let prev = ALLOW_DESK_ZORDER.replace(true);
     let after = match anchor {
@@ -640,7 +641,9 @@ pub fn place_desktop_zorder(show: isize, input: isize, anchor: smooth_platform::
     };
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
     unsafe {
-        let _ = SetWindowPos(hwnd(input), Some(after), 0, 0, 0, 0, flags);
+        if SetWindowPos(hwnd(input), Some(after), 0, 0, 0, 0, flags).is_err() && matches!(anchor, smooth_platform::wins::DeskZOrder::Above(_)) {
+            let _ = SetWindowPos(hwnd(input), Some(HWND_TOP), 0, 0, 0, 0, flags);
+        }
         let _ = SetWindowPos(hwnd(show), Some(hwnd(input)), 0, 0, 0, 0, flags);
     }
     ALLOW_DESK_ZORDER.set(prev);
@@ -967,6 +970,25 @@ mod tests {
             assert!(is_above(input, show), "input must stay above show");
             assert!(is_above(show, host), "show must remain above desktop host");
             assert!(!is_topmost(input) && !is_topmost(show), "desktop pair must remain non-topmost");
+
+            // Build 26300 Show Desktop anchor: hidden non-topmost sibling directly above raised host.
+            let hidden_prev = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), None, WS_POPUP, 0, 0, 0, 0, None, None, None, None).unwrap();
+            let _ = SetWindowPos(hidden_prev, Some(HWND_TOP), 0, 0, 0, 0, flags);
+            let _ = SetWindowPos(host, Some(hidden_prev), 0, 0, 0, 0, flags);
+            assert!(is_above(host, input), "precondition: raised host sits above desktop input");
+            place_desktop_zorder(id(show), id(input), smooth_platform::wins::DeskZOrder::Above(id(hidden_prev)));
+            assert!(is_above(hidden_prev, input), "desktop input must insert after hidden non-topmost sibling");
+            assert!(is_above(input, show), "input must stay above show");
+            assert!(is_above(show, host), "show must rise above raised host via hidden non-topmost sibling");
+            assert!(!is_topmost(input) && !is_topmost(show), "hidden sibling anchor must never promote to topmost");
+
+            // TOCTOU fallback: if the anchor HWND was destroyed before placement, fall back to HWND_TOP.
+            let stale_id = id(hidden_prev);
+            let _ = DestroyWindow(hidden_prev);
+            let _ = SetWindowPos(host, Some(HWND_TOP), 0, 0, 0, 0, flags);
+            place_desktop_zorder(id(show), id(input), smooth_platform::wins::DeskZOrder::Above(stale_id));
+            assert!(is_above(input, show) && is_above(show, host), "stale anchor must fall back to HWND_TOP above host");
+            assert!(!is_topmost(input) && !is_topmost(show), "stale anchor fallback must stay non-topmost");
 
             for w in [normal, input, show, host] {
                 let _ = DestroyWindow(w);
