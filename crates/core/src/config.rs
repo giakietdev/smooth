@@ -1992,12 +1992,20 @@ mod tests {
         use crate::desktop::{DesktopBox, DesktopCfg, DesktopItem, DEFAULT_SNAP, MIN_H, MIN_W};
         let legacy = Config::parse("[bar]\nmagnify = false\n");
         assert_eq!(legacy.desktop, DesktopCfg::default());
-        assert!(!legacy.desktop.enabled && !legacy.desktop.hidden && !legacy.desktop.locked && legacy.desktop.toggle_key && legacy.desktop.snap == DEFAULT_SNAP);
+        assert!(
+            !legacy.desktop.enabled
+                && !legacy.desktop.hidden
+                && !legacy.desktop.locked
+                && legacy.desktop.toggle_key
+                && legacy.desktop.snap == DEFAULT_SNAP
+                && legacy.desktop.opacity == crate::desktop::DEFAULT_OPACITY
+        );
 
         let mut c = Config::default();
         c.desktop.enabled = true;
         c.desktop.locked = true;
         c.desktop.snap = 16.0;
+        c.desktop.opacity = 0.22;
         c.desktop.boxes.push(DesktopBox {
             id: 1,
             title: "Work".into(),

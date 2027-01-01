@@ -8,7 +8,7 @@ use smooth_compose::parts::{glide, push, soft_edges, Caret, Frame, Lens, Marquee
 use smooth_compose::play;
 use smooth_compose::reading::reads_rtl;
 use smooth_compose::{Gfx, Glass, GlassStyle, Layer, Shape};
-use smooth_core::color::Color;
+use smooth_core::color::{Color, Palette};
 use smooth_core::config::Edge;
 use smooth_core::date::Date;
 use smooth_core::start::{Target, Tile, Zone};
@@ -1209,6 +1209,20 @@ pub struct Surface {
     pub rect: Rect,
 }
 
+/// Build a dedicated Acrylic frosted-glass palette for `What::DesktopBox(_)` without affecting Taskbar/Overlay.
+/// Preserves High Contrast themes verbatim (`base.edge.is_some()`).
+pub fn desk_palette(base: &Palette, opacity: f32) -> Palette {
+    if base.edge.is_some() {
+        return *base;
+    }
+    let alpha = if opacity.is_finite() { opacity.clamp(smooth_core::desktop::MIN_OPACITY, smooth_core::desktop::MAX_OPACITY) } else { smooth_core::desktop::DEFAULT_OPACITY };
+    let bottom_alpha = (alpha + 0.05).min(0.95);
+    let mut pal = *base;
+    pal.tint = (base.tint.0.alpha(alpha), base.tint.1.alpha(bottom_alpha));
+    pal.rim = if base.dark { (Color::WHITE.alpha(0.24), Color::WHITE.alpha(0.06)) } else { (Color::WHITE.alpha(0.75), Color::WHITE.alpha(0.24)) };
+    pal
+}
+
 impl Surface {
     /// `anchor`: the point that stays while the glass grows.
     pub fn new(cx: &Cx, style: &GlassStyle, overlay: (f32, f32), what: &What, r: Rect, anchor: (f32, f32)) -> Result<Surface> {
@@ -1216,7 +1230,8 @@ impl Surface {
         if matches!(what, What::Menu(_) | What::StartFolder(_)) {
             glass.over()?;
         }
-        glass.style(style, &cx.st.pal)?;
+        let pal = if matches!(what, What::DesktopBox(_)) { desk_palette(&cx.st.pal, cx.st.cfg.desktop.opacity) } else { cx.st.pal };
+        glass.style(style, &pal)?;
         glass.set_anchor(anchor.0, anchor.1)?;
         let mut s = Surface { what: what.clone(), key: views::key(cx.st, what, cx.ctx.monitor), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
         s.glass.move_to(s.shape(cx, r), None)?;
@@ -1308,7 +1323,8 @@ impl Surface {
     }
     /// Colours or sizes changed: start over, without a transition.
     pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {
-        self.glass.style(style, &cx.st.pal)?;
+        let pal = if matches!(self.what, What::DesktopBox(_)) { desk_palette(&cx.st.pal, cx.st.cfg.desktop.opacity) } else { cx.st.pal };
+        self.glass.style(style, &pal)?;
         for (p, _) in self.old.drain(..) {
             p.remove(&self.glass);
         }
@@ -1440,5 +1456,28 @@ mod tests {
         assert_eq!(ring_spring(s, true), None);
         assert_eq!(ring_spring(None, false), None);
         assert_eq!(ring_spring(None, true), None);
+    }
+    #[test]
+    fn desk_palette_handles_light_dark_and_high_contrast() {
+        use smooth_core::color::{rgb, Contrast};
+
+        let light_base = Palette::new(false, rgb(0x3b82f6), 0.7);
+        let light = desk_palette(&light_base, 0.34);
+        assert!((light.tint.0.a - 0.34).abs() < 1e-6);
+        assert!((light.tint.1.a - 0.39).abs() < 1e-6);
+        assert_eq!(light.rim, (Color::WHITE.alpha(0.75), Color::WHITE.alpha(0.24)));
+        assert!(light.tint.0.a < light_base.tint.0.a, "light desktop box avoids taskbar opaque boost");
+
+        let dark_base = Palette::new(true, rgb(0x3b82f6), 0.7);
+        let dark = desk_palette(&dark_base, 0.18);
+        assert!((dark.tint.0.a - 0.18).abs() < 1e-6);
+        assert!((dark.tint.1.a - 0.23).abs() < 1e-6);
+        assert_eq!(dark.rim, (Color::WHITE.alpha(0.24), Color::WHITE.alpha(0.06)));
+
+        let clamped = desk_palette(&dark_base, f32::NAN);
+        assert!((clamped.tint.0.a - smooth_core::desktop::DEFAULT_OPACITY).abs() < 1e-6);
+
+        let hc_base = Palette::contrast(Contrast { window: rgb(0x000000), text: rgb(0xffffff), highlight: rgb(0xd6b4fd), highlight_text: rgb(0x2b2b2b), link: rgb(0x8080ff) });
+        assert_eq!(desk_palette(&hc_base, 0.18), hc_base, "high contrast theme stays 100% opaque and untouched");
     }
 }

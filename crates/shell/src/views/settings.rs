@@ -381,7 +381,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "bar.locked",
             "bar.scrolling",
         ],
-        Page::Desktop => &["desktop.enabled", "desktop.hidden", "desktop.locked", "desktop.toggle_key", "desktop.snap"],
+        Page::Desktop => &["desktop.enabled", "desktop.hidden", "desktop.locked", "desktop.toggle_key", "desktop.snap", "desktop.opacity"],
         Page::Islands => &[
             "bar.order",
             "bar.left",
@@ -747,6 +747,14 @@ fn desktop(l: &mut List) {
         cfg.toggle_key,
         |c| c.desktop.toggle_key ^= true,
     );
+    if st.contrast.is_none() {
+        let opacity = cfg.opacity.clamp(smooth_core::desktop::MIN_OPACITY, smooth_core::desktop::MAX_OPACITY);
+        let at = (opacity - smooth_core::desktop::MIN_OPACITY) / (smooth_core::desktop::MAX_OPACITY - smooth_core::desktop::MIN_OPACITY);
+        l.amount(desk_text("Box transparency", "Độ trong suốt khung"), &percent((opacity * 100.0).round() as u8), at, Slide::DesktopOpacity);
+        let presets: [(&str, f32); 3] = [(desk_text("Clear", "Siêu trong"), 0.18), (desk_text("Acrylic", "Kính mờ"), smooth_core::desktop::DEFAULT_OPACITY), (desk_text("Frosted", "Rõ nét"), 0.56)];
+        let picks: Vec<Pick> = presets.iter().map(|&(label, val)| (label, (opacity - val).abs() < 0.02, Rc::new(move |c: &mut Config| c.desktop.opacity = val) as Change)).collect();
+        l.pick(desk_text("Glass preset", "Kiểu kính nhanh"), desk_text("Quick Acrylic transparency levels for desktop boxes", "Chọn nhanh mức kính mờ Acrylic cho khung trên màn hình nền"), &picks);
+    }
     l.button(
         desk_text("Create a new box", "Tạo khung mới"),
         desk_text("Adds a glass folder on this screen", "Thêm khung kính mới trên màn hình hiện tại"),

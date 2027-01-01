@@ -231,6 +231,7 @@ pub enum Slide {
     Recent,
     Distance,
     Size,
+    DesktopOpacity,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

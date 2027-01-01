@@ -82,7 +82,7 @@ impl DeskLayer {
             gfx: gfx.clone(),
             _target: target,
             root,
-            style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st), (0.0, 1.0))?,
+            style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st), (0.0, 1.0))?.with_blur(14.0 * scale),
             wall: None,
             lens: Lens::new(gfx)?,
             boxes: HashMap::new(),
@@ -139,11 +139,21 @@ impl DeskLayer {
             }
             None => Backdrop::Live,
         };
-        self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st), (0.0, 1.0))?;
+        self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st), (0.0, 1.0))?.with_blur(14.0 * self.scale);
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
         let mut done = Ok(());
         for s in self.boxes.values_mut() {
             done = done.and(s.redo(&cx, &self.style));
+        }
+        done
+    }
+
+    /// Update only desktop box glass tint & rim brushes live when `desktop.opacity` changes.
+    pub fn restyle_opacity(&mut self, st: &State) -> Result<()> {
+        let pal = crate::surface::desk_palette(&st.pal, st.cfg.desktop.opacity);
+        let mut done = Ok(());
+        for s in self.boxes.values_mut() {
+            done = done.and(s.glass.style(&self.style, &pal));
         }
         done
     }

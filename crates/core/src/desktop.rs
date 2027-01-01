@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 pub const DEFAULT_SNAP: f32 = 12.0;
+pub const DEFAULT_OPACITY: f32 = 0.34;
+pub const MIN_OPACITY: f32 = 0.10;
+pub const MAX_OPACITY: f32 = 0.85;
 pub const HEADER_H: f32 = 38.0;
 pub const MIN_W: f32 = 204.0;
 pub const MIN_H: f32 = 148.0;
@@ -22,12 +25,13 @@ pub struct DesktopCfg {
     pub locked: bool,
     pub toggle_key: bool,
     pub snap: f32,
+    pub opacity: f32,
     pub boxes: Vec<DesktopBox>,
 }
 
 impl Default for DesktopCfg {
     fn default() -> Self {
-        Self { enabled: false, hidden: false, locked: false, toggle_key: true, snap: DEFAULT_SNAP, boxes: vec![] }
+        Self { enabled: false, hidden: false, locked: false, toggle_key: true, snap: DEFAULT_SNAP, opacity: DEFAULT_OPACITY, boxes: vec![] }
     }
 }
 
@@ -39,6 +43,7 @@ impl DesktopCfg {
 
     pub fn repair(&mut self) {
         self.snap = if self.snap.is_finite() { self.snap.clamp(0.0, 48.0).round() } else { DEFAULT_SNAP };
+        self.opacity = if self.opacity.is_finite() { self.opacity.clamp(MIN_OPACITY, MAX_OPACITY) } else { DEFAULT_OPACITY };
         let mut used = HashSet::new();
         let mut next = self.boxes.iter().map(|b| b.id).max().unwrap_or(0).saturating_add(1).max(1);
         for b in &mut self.boxes {
@@ -455,5 +460,23 @@ mod tests {
         assert!(!ids.contains(&0));
         assert_eq!((cfg.boxes[0].w, cfg.boxes[0].h, cfg.boxes[0].items.len()), (MIN_W, MIN_H, 1));
         assert_eq!((cfg.boxes[1].x, cfg.boxes[1].y), (40.0, 40.0));
+    }
+
+    #[test]
+    fn desktop_cfg_opacity_clamps_and_recovers_non_finite() {
+        for (raw, expected) in [
+            (0.0, MIN_OPACITY),
+            (-0.5, MIN_OPACITY),
+            (0.18, 0.18),
+            (0.56, 0.56),
+            (1.0, MAX_OPACITY),
+            (f32::NAN, DEFAULT_OPACITY),
+            (f32::INFINITY, DEFAULT_OPACITY),
+            (f32::NEG_INFINITY, DEFAULT_OPACITY),
+        ] {
+            let mut cfg = DesktopCfg { opacity: raw, ..Default::default() };
+            cfg.repair();
+            assert_eq!(cfg.opacity, expected, "raw={raw}");
+        }
     }
 }

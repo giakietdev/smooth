@@ -1267,6 +1267,11 @@ impl App {
             Slide::Shadows => self.set(|c| c.look.shadows = (v * 20.0).round() * 5.0),
             Slide::Corners => self.set(|c| c.look.corners = (v * 20.0).round() * 5.0),
             Slide::IconSize => self.set(|c| c.bar.icon_size = (Bar::ICON_SIZE_MIN + (Bar::ICON_SIZE_MAX - Bar::ICON_SIZE_MIN) * v).round()),
+            Slide::DesktopOpacity => {
+                let o = smooth_core::desktop::MIN_OPACITY + (smooth_core::desktop::MAX_OPACITY - smooth_core::desktop::MIN_OPACITY) * v;
+                let o = (o * 100.0).round() / 100.0;
+                self.set(|c| c.desktop.opacity = o);
+            }
         }
     }
     fn slide_end(&mut self, s: &Slide) {
