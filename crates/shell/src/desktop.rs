@@ -155,7 +155,6 @@ impl DeskLayer {
         }
     }
 
-    #[allow(dead_code)]
     pub fn recover(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>) -> Result<()> {
         let r = self.restyle(st, motion, solid, wall);
         self.settle();

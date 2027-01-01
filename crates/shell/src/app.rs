@@ -825,10 +825,7 @@ impl App {
         }
         // The graphics device can be taken away at any time: a driver update, a crash, sleep.
         if failed && self.gfx.recover() {
-            for s in &mut self.screens {
-                s.recover_thumbs();
-            }
-            self.restyle();
+            self.restyle_after_recover();
             (failed, whole) = (false, true);
             for s in &mut self.screens {
                 failed |= s.refresh(&self.st, self.motion, &self.shown, topic::ALL).is_err();
@@ -2358,6 +2355,21 @@ impl App {
             d.sync_zorder(anchor);
         }
     }
+    /// Rebuild thumbnails, restyle all screens, and recover + settle every desktop layer after a graphics device reset.
+    fn restyle_after_recover(&mut self) {
+        let solid = self.solid();
+        let use_wall = self.wallpaper_glass();
+        for s in &mut self.screens {
+            s.recover_thumbs();
+            let wall = self.walls.get(&s.m.id).filter(|_| use_wall);
+            let _ = s.restyle(&self.st, self.motion, solid, wall);
+        }
+        for d in &mut self.desks {
+            let wall = self.walls.get(&d.m.id).filter(|_| use_wall);
+            let _ = d.recover(&self.st, self.motion, solid, wall);
+        }
+        self.dirty = topic::ALL;
+    }
     /// Screens came, went or changed size.
     fn rebuild(&mut self) {
         let same = {
@@ -2367,10 +2379,7 @@ impl App {
         };
         if same {
             if self.gfx.recover() {
-                for s in &mut self.screens {
-                    s.recover_thumbs();
-                }
-                self.restyle();
+                self.restyle_after_recover();
             } else {
                 for s in &mut self.screens {
                     s.check_thumbs();
