@@ -475,6 +475,12 @@ fn written(path: &Path) -> Option<SystemTime> {
 fn with_saver(b: Option<power::Battery>, told: u8) -> Option<power::Battery> {
     b.map(|b| power::Battery { saver: b.saver || told != 0, ..b })
 }
+
+/// Whether Smooth may hide the Windows taskbar, reserve appbar space, and take global keys.
+/// Deferred on first launch (`!welcomed`) until the user completes the Welcome wizard.
+fn should_take_over(run: Run, welcomed: bool) -> bool {
+    !run.trial && (welcomed || run.hands_off)
+}
 fn power_source_changed(before: Option<power::Battery>, after: Option<power::Battery>) -> bool {
     before.map(|b| (b.plugged, b.saver)) != after.map(|b| (b.plugged, b.saver))
 }
@@ -652,6 +658,8 @@ impl App {
         })?;
         // take_over reserves space after asking Explorer to hide its bar. Reserving it
         // in build would queue a strip helper per screen ahead of that request.
+        // Call take_over() unconditionally so reserve() still arms wins::FOLLOW in --try
+        // and pre-Welcome mode; taskbar hide, key hooks, and appbar strip remain gated on should_take_over.
         a.take_over();
         // Everything else arrives while the bar is already there.
         a.banners();
@@ -2327,7 +2335,7 @@ impl App {
         } else {
             self.after(Tick::Display, 2000);
             self.failed += 1;
-            if self.failed == GIVE_BACK && !self.run.trial {
+            if self.failed == GIVE_BACK && should_take_over(self.run, self.st.cfg.general.welcomed) {
                 // Nothing to show, so nobody should have to do without the real one.
                 keys::stop();
                 tray::stop();
@@ -2440,12 +2448,13 @@ impl App {
     }
     fn take_keys(&self) {
         let g = &self.st.cfg.general;
-        let on = !self.run.trial && !self.game;
-        let win_only = !self.run.trial && self.game && g.win_key;
+        let allowed = should_take_over(self.run, g.welcomed);
+        let on = allowed && !self.game;
+        let win_only = allowed && self.game && g.win_key;
         keys::WIN_ONLY.store(win_only, Relaxed);
         keys::WIN.store(on && g.win_key, Relaxed);
         keys::THEIR_START.store(self.st.cfg.search.windows_start, Relaxed);
-        let alt_tab = !self.run.trial && g.alt_tab;
+        let alt_tab = allowed && g.alt_tab;
         keys::ALT_TAB.store(alt_tab, Relaxed);
         keys::SAME_APP.store(alt_tab && self.st.cfg.switcher.same_app, Relaxed);
         keys::VOLUME.store(on && g.media_keys, Relaxed);
@@ -2466,7 +2475,7 @@ impl App {
     pub fn take_over(&mut self) {
         self.take_keys();
         let g = &self.st.cfg.general;
-        let on = !self.run.trial;
+        let on = should_take_over(self.run, g.welcomed);
         if on && g.replace_taskbar {
             taskbar::hide();
             self.after(Tick::Cover, 500);
@@ -2490,7 +2499,7 @@ impl App {
         // too, to leave the window in front its buttons.
         let follow = |h: Hide| h == Hide::Covered || h == Hide::Always && matches!(c.bar.edge, Edge::Top | Edge::Right);
         wins::FOLLOW.store(c.bar.backing == Backing::Filled || self.screens.iter().any(|s| follow(self.st.hide_on(s.m.id))), Relaxed);
-        let on = c.bar.reserve_space && c.general.replace_taskbar && !self.run.trial && !self.xbox;
+        let on = c.bar.reserve_space && c.general.replace_taskbar && should_take_over(self.run, c.general.welcomed) && !self.xbox;
         for s in &mut self.screens {
             s.reserve(&self.st, on && self.st.hide_on(s.m.id) == Hide::Never);
         }
@@ -3761,7 +3770,7 @@ impl App {
             let g = &c.general;
             let hides: Vec<Hide> = self.st.displays.iter().map(|d| c.bar.hide_on(&d.key)).collect();
             let keys = (g.win_key, c.search.windows_start, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard, g.search_key);
-            (hides, g.replace_taskbar, keys, c.home.notifications, c.bar.reserve_space, c.bar.hide, c.bar.backing)
+            (hides, g.welcomed, g.replace_taskbar, keys, c.home.notifications, c.bar.reserve_space, c.bar.hide, c.bar.backing)
         };
         if g(&was) != g(&now) {
             self.take_over();
@@ -4588,5 +4597,14 @@ mod tests {
         assert_eq!(active_app_id(&st, 30, 30, false, 0), None);
         // Smooth's own overlay window falls back to `st.active`.
         assert_eq!(active_app_id(&st, 40, 40, true, 0).as_deref(), Some("editor"));
+    }
+
+    #[test]
+    fn take_over_waits_for_welcome_and_respects_trial() {
+        assert!(!should_take_over(Run::default(), false), "first launch defers taskbar takeover until Welcome completes");
+        assert!(should_take_over(Run::default(), true));
+        assert!(!should_take_over(Run { trial: true, ..Default::default() }, true), "--try must never take over");
+        assert!(!should_take_over(Run { trial: true, hands_off: true, ..Default::default() }, false));
+        assert!(should_take_over(Run { hands_off: true, ..Default::default() }, false));
     }
 }

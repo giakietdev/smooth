@@ -77,8 +77,18 @@ pub fn draw(ui: &mut Ui, step: u8) {
                 ui.toggle(r, pad, 16.0, on, t, act);
             }
             ui.button(foot.cut_right(110.0).inset(6.0, 0.0), None, tr("Back"), Kind::Quiet, Act::Open(What::Welcome(1)));
-            ui.button(next, None, tr("Start"), Kind::Primary, Act::Close);
+            ui.button(next, None, finish_label_for(smooth_core::i18n::language_code(), tr("Start")), Kind::Primary, Act::Close);
         }
+    }
+}
+
+/// Keeps the Welcome finish button natural in Vietnamese (`"Bắt đầu"`) without altering the
+/// shared `"Start"` key used by the Start Menu or breaking `catalogs_are_whole` across 39 locales.
+fn finish_label_for(code: &str, fallback: &'static str) -> &'static str {
+    if code == "vi" {
+        "Bắt đầu"
+    } else {
+        fallback
     }
 }
 fn head(ui: &mut Ui, a: &mut Rect, title: &str, sub: &str) {
@@ -92,5 +102,17 @@ pub fn mark(ui: &Ui, r: Rect) {
     let (s, gap) = (r.w * 0.46, r.w * 0.08);
     for (i, col) in [c.accent, c.accent.mix(c.text, 0.55), c.accent.mix(c.text, 0.55), c.accent].into_iter().enumerate() {
         ui.p.fill(rect(r.x + (i % 2) as f32 * (s + gap), r.y + (i / 2) as f32 * (s + gap), s, s), s * 0.38, col);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finish_button_uses_vietnamese_label_without_changing_start_menu() {
+        assert_eq!(finish_label_for("vi", "Start"), "Bắt đầu");
+        assert_eq!(finish_label_for("en", "Start"), "Start");
+        assert_eq!(finish_label_for("pl", "Start"), "Start");
     }
 }

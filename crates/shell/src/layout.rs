@@ -523,6 +523,7 @@ mod tests {
         let sh = shared();
         let (mut ctx, mut st) = screen(1000.0, 900.0);
         spread(&mut st);
+        st.cfg.bar.meters = smooth_core::config::Meters::Full;
         let v = islands(&st, &sh, &mut ctx, None);
         let on = |i| v.iter().any(|x| x.0 == i);
         assert!(on(Island::ShowDesktop) && !on(Island::Cpu), "{v:?}");
@@ -772,6 +773,17 @@ mod tests {
                 assert_eq!(strip(&st) - pill.far(), if distance == 0.0 { 0.0 } else { 4.0 }, "the windows end just above it");
                 assert!(sink(&st) >= 0.0, "it never leaves the edge");
             }
+        }
+    }
+    #[test]
+    fn laptop_default_bar_fits_more_than_four_apps() {
+        let sh = shared();
+        for (w, h) in [(1366.0, 768.0), (1280.0, 720.0)] {
+            let (mut ctx, mut st) = screen(w, h);
+            st.tasks = (0..8).map(|i| smooth_core::tasks::Task { id: format!("app-{i}"), windows: vec![i as isize + 1], pinned: true }).collect();
+            let row = islands(&st, &sh, &mut ctx, None);
+            assert!(row.iter().any(|(i, _)| *i == Island::Apps));
+            assert!(ctx.apps > 4, "expected > 4 visible app icons on {w}x{h}, got {}", ctx.apps);
         }
     }
 }

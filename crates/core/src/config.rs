@@ -1137,7 +1137,7 @@ impl Default for Bar {
         use Island::*;
         Self {
             edge: Edge::Bottom,
-            order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
+            order: vec![Memory, Cpu, Tray, Status, Pill, Apps],
             left: vec![],
             right: vec![],
             locked: false,
@@ -1169,7 +1169,7 @@ impl Default for Bar {
             badges: true,
             previews: Previews::Always,
             peek: false,
-            meters: Meters::Full,
+            meters: Meters::Compact,
             disk: DiskShows::Free,
             drive: String::new(),
             adapter: String::new(),
@@ -1189,7 +1189,7 @@ impl Default for Bar {
             tray_order: vec![],
             by_tray: vec![],
             tray_hidden: vec![],
-            tray_arrow: false,
+            tray_arrow: true,
         }
     }
 }
@@ -1197,7 +1197,7 @@ impl Default for QuickCfg {
     fn default() -> Self {
         use Tile::*;
         Self {
-            tiles: vec![Network, Bluetooth, Sound, Power, Quiet, Focus, Theme, Screenshot, ColourPicker, NightLight, Cast, Accessibility],
+            tiles: vec![Network, Bluetooth, Sound, Power, Quiet, Focus, Theme, Screenshot, ColourPicker, NightLight, Project, Cast, Accessibility],
             percent: false,
             all_screens: false,
             chime: false,
@@ -1510,6 +1510,7 @@ mod tests {
         let new = c.reset(&["bar.hide", "look.tint"]);
         assert_eq!(new, Config { look: Look { tint: Look::default().tint, ..c.look.clone() }, bar: Bar { hide: Bar::default().hide, ..c.bar.clone() }, ..c.clone() });
         assert_eq!(c.reset(&["bar.pins", "bar.none", "none.at_all"]).bar.pins, None);
+        c.bar.put(Island::Tray, None);
         assert_eq!((c.bar.zone(Island::Tray), c.reset(&["bar.order"]).bar.zone(Island::Tray)), (None, Some(Zone::Middle)));
     }
     #[test]
@@ -1779,48 +1780,48 @@ mod tests {
         b.put(ShowDesktop, Some(Zone::Right));
         b.toggle_tray_pin("app:chat:1");
         b.arrange(Layout::Windows);
-        assert_eq!((&b.left[..], &b.order[..], &b.right[..]), (&[Apps][..], &[Pill][..], &[Disk, Memory, Cpu, Ai, Github, Tray, Status, ShowDesktop][..]));
+        assert_eq!((&b.left[..], &b.order[..], &b.right[..]), (&[Apps][..], &[Pill][..], &[Memory, Cpu, Github, Tray, Status, ShowDesktop][..]));
         // Choosing it again leaves alone what was moved since.
         b.right.swap(0, 1);
         b.arrange(Layout::Windows);
-        assert_eq!((b.layout(), b.right[0]), (Some(Layout::Windows), Memory));
+        assert_eq!((b.layout(), b.right[0]), (Some(Layout::Windows), Cpu));
         b.arrange(Layout::Middle);
-        assert_eq!((&b.left[..], &b.order[..], &b.right[..]), (&[][..], &[Memory, Disk, Cpu, Github, Tray, Status, Pill, Apps, Ai][..], &[ShowDesktop][..]));
+        assert_eq!((&b.left[..], &b.order[..], &b.right[..]), (&[][..], &[Cpu, Memory, Github, Tray, Status, Pill, Apps][..], &[ShowDesktop][..]));
         b.put(Status, Some(Zone::Right));
         assert_eq!(b.layout(), None);
         b.reset_layout();
-        assert_eq!((&b.left[..], &b.order[..], &b.right[..]), (&[][..], &[Disk, Memory, Cpu, Tray, Status, Pill, Apps, Ai][..], &[][..]));
+        assert_eq!((&b.left[..], &b.order[..], &b.right[..]), (&[][..], &[Memory, Cpu, Tray, Status, Pill, Apps][..], &[][..]));
     }
     #[test]
     fn arranging_a_layout_keeps_hidden_islands_hidden() {
         use Island::*;
-        // Default bar has ShowDesktop, Tray, and extra widgets hidden: Middle -> Windows -> Middle keeps them hidden.
+        // Default bar has ShowDesktop, Disk, Ai, and extra widgets hidden: Middle -> Windows -> Middle keeps them hidden.
         let mut b = Bar::default();
         b.arrange(Layout::Windows);
         assert_eq!(b.layout(), Some(Layout::Windows));
-        assert_eq!((&b.left[..], &b.order[..], &b.right[..]), (&[Apps][..], &[Pill][..], &[Disk, Memory, Cpu, Ai, Status][..]));
+        assert_eq!((&b.left[..], &b.order[..], &b.right[..]), (&[Apps][..], &[Pill][..], &[Memory, Cpu, Tray, Status][..]));
         b.arrange(Layout::Middle);
         assert_eq!(b.layout(), Some(Layout::Middle));
-        assert_eq!((&b.left[..], &b.order[..], &b.right[..]), (&[][..], &[Disk, Memory, Cpu, Status, Pill, Apps, Ai][..], &[][..]));
+        assert_eq!((&b.left[..], &b.order[..], &b.right[..]), (&[][..], &[Memory, Cpu, Tray, Status, Pill, Apps][..], &[][..]));
 
         // Windows -> Middle -> Windows preserves hidden islands as well.
         b.arrange(Layout::Windows);
-        b.put(Disk, None);
-        b.put(Ai, None);
+        b.put(Tray, None);
+        b.put(Memory, None);
         b.arrange(Layout::Middle);
-        assert_eq!((b.layout(), &b.left[..], &b.order[..], &b.right[..]), (Some(Layout::Middle), &[][..], &[Memory, Cpu, Status, Pill, Apps][..], &[][..]));
+        assert_eq!((b.layout(), &b.left[..], &b.order[..], &b.right[..]), (Some(Layout::Middle), &[][..], &[Cpu, Status, Pill, Apps][..], &[][..]));
         b.arrange(Layout::Windows);
-        assert_eq!((b.layout(), &b.left[..], &b.order[..], &b.right[..]), (Some(Layout::Windows), &[Apps][..], &[Pill][..], &[Memory, Cpu, Status][..]));
+        assert_eq!((b.layout(), &b.left[..], &b.order[..], &b.right[..]), (Some(Layout::Windows), &[Apps][..], &[Pill][..], &[Cpu, Status][..]));
 
-        // Hiding Apps, Pill, Status, Tray, ShowDesktop, or widgets keeps them hidden and preserves layout classification.
+        // Hiding Apps, Pill, Status, ShowDesktop, Disk, or widgets keeps them hidden and preserves layout classification.
         for hidden in [Apps, Pill, Status] {
             let mut b = Bar::default();
             b.put(hidden, None);
             assert_eq!(b.layout(), Some(Layout::Middle), "{hidden:?}");
             b.arrange(Layout::Windows);
-            assert_eq!((b.layout(), b.zone(hidden), b.zone(ShowDesktop), b.zone(Tray)), (Some(Layout::Windows), None, None, None), "{hidden:?}");
+            assert_eq!((b.layout(), b.zone(hidden), b.zone(ShowDesktop), b.zone(Disk)), (Some(Layout::Windows), None, None, None), "{hidden:?}");
             b.arrange(Layout::Middle);
-            assert_eq!((b.layout(), b.zone(hidden), b.zone(ShowDesktop), b.zone(Tray)), (Some(Layout::Middle), None, None, None), "{hidden:?}");
+            assert_eq!((b.layout(), b.zone(hidden), b.zone(ShowDesktop), b.zone(Disk)), (Some(Layout::Middle), None, None, None), "{hidden:?}");
             b.arrange(Layout::Windows);
             assert_eq!((b.layout(), b.zone(hidden)), (Some(Layout::Windows), None), "{hidden:?}");
         }
@@ -1895,7 +1896,7 @@ mod tests {
     #[test]
     fn the_tray_starts_next_to_the_clock() {
         use Island::*;
-        let mut b = Config::parse("[bar]\nright = ['cpu', 'status', 'show-desktop']").bar;
+        let mut b = Config::parse("[bar]\norder = ['pill', 'apps']\nright = ['cpu', 'status', 'show-desktop']").bar;
         b.toggle_tray_pin("app:chat:1");
         assert_eq!(b.right, [Cpu, Tray, Status, ShowDesktop]);
         b.put(Tray, Some(Zone::Left));
