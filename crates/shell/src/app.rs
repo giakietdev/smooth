@@ -3153,6 +3153,18 @@ impl App {
                 self.st.autostart = crate::install::autostart();
                 self.st.claude_ready = crate::install::claude_ready();
             }
+            What::DesktopPicker(_) => {
+                self.st.drafts.insert(Field::DesktopSearch, TextBox::default());
+                self.set_field(Some(Field::DesktopSearch));
+                self.refresh_apps();
+            }
+            What::DesktopRename(id) => {
+                let title = self.st.cfg.desktop.boxes.iter().find(|b| b.id == *id).map(|b| b.title.clone()).unwrap_or_default();
+                let mut tb = TextBox::new(&title);
+                tb.select_all();
+                self.st.drafts.insert(Field::DesktopTitle, tb);
+                self.set_field(Some(Field::DesktopTitle));
+            }
             _ => {}
         }
     }

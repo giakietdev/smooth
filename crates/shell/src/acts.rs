@@ -856,6 +856,25 @@ impl App {
                     None => {}
                 }
             }
+            Act::DesktopOpenPicker(id) => {
+                let anchor = if self.screen(at.monitor).is_some() { Some(rect(at.from.x, at.from.bottom() + 6.0, 0.0, 0.0)) } else { Some(Rect::default()) };
+                self.open(What::DesktopPicker(id), Some(at.monitor), anchor);
+            }
+            Act::DesktopOpenRename(id) => {
+                let anchor = if self.screen(at.monitor).is_some() { Some(rect(at.x, at.y, 0.0, 0.0)) } else { Some(Rect::default()) };
+                self.open(What::DesktopRename(id), Some(at.monitor), anchor);
+            }
+            Act::DesktopToggleApp(box_id, app_id) => {
+                self.set(|c| {
+                    if let Some(b) = c.desktop.boxes.iter_mut().find(|b| b.id == box_id) {
+                        if let Some(pos) = b.items.iter().position(|it| matches!(it, smooth_core::desktop::DesktopItem::App { id } if id.eq_ignore_ascii_case(&app_id))) {
+                            b.items.remove(pos);
+                        } else {
+                            smooth_core::desktop::add_app(&mut b.items, &app_id);
+                        }
+                    }
+                });
+            }
         }
         if done {
             self.leave_menu();
@@ -1084,7 +1103,20 @@ impl App {
             a.dirty |= topic::EDIT;
         };
         match f {
-            Field::Search | Field::Filter | Field::Clips | Field::Find => {}
+            Field::Search | Field::Filter | Field::Clips | Field::Find | Field::DesktopSearch => {}
+            Field::DesktopTitle => {
+                if let Some(What::DesktopRename(id)) = self.panel().cloned() {
+                    if !text.is_empty() {
+                        self.set(|c| {
+                            if let Some(b) = c.desktop.boxes.iter_mut().find(|b| b.id == id) {
+                                b.title = text;
+                            }
+                        });
+                    }
+                }
+                self.st.drafts.remove(&Field::DesktopTitle);
+                self.close(true);
+            }
             Field::FolderName => self.set_field(None),
             Field::Todo | Field::Agenda => {
                 let today = self.st.today();

@@ -60,6 +60,8 @@ pub enum What {
     Settings(Page),
     Welcome(u8),
     DesktopBox(u32),
+    DesktopPicker(u32),
+    DesktopRename(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,6 +188,10 @@ pub enum Field {
     Clips,
     /// The search in the settings.
     Find,
+    /// Search inside the Desktop Glass Folder app picker.
+    DesktopSearch,
+    /// New title inside the Desktop Glass Folder rename popover.
+    DesktopTitle,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -412,6 +418,9 @@ pub enum Act {
     DesktopToggleLock,
     DesktopDelete(u32),
     DesktopOpenItem(u32, usize),
+    DesktopOpenPicker(u32),
+    DesktopOpenRename(u32),
+    DesktopToggleApp(u32, String),
 }
 
 #[derive(Clone, Debug, PartialEq)]

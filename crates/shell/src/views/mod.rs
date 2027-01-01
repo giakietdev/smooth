@@ -79,6 +79,8 @@ pub fn title(st: &State, w: &What) -> String {
         What::DesktopBox(id) => {
             st.cfg.desktop.boxes.iter().find(|b| b.id == *id).filter(|b| !b.title.trim().is_empty()).map(|b| b.title.clone()).unwrap_or_else(|| desktop::desk_text("Desktop", "Màn hình nền").into())
         }
+        What::DesktopPicker(_) => desktop::desk_text("Add apps", "Thêm ứng dụng").into(),
+        What::DesktopRename(_) => desktop::desk_text("Rename box", "Đổi tên khung").into(),
         What::Switcher => tr("Switch windows").into(),
         What::Menu(Menu::Uninstall(id)) => menu::question(st, id),
         What::Menu(Menu::End(p)) => menu::ending(st, p),
@@ -133,6 +135,8 @@ pub fn topics(w: &What) -> u32 {
         What::Note => NOTES | ICONS,
         What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE | PLAYERS,
         What::DesktopBox(_) => DESKTOP | ICONS | APPS,
+        What::DesktopPicker(_) => DESKTOP | APPS | ICONS | EDIT | VIEW,
+        What::DesktopRename(_) => DESKTOP | EDIT | VIEW,
     }
 }
 
@@ -201,6 +205,8 @@ pub fn key(st: &State, w: &What, monitor: isize) -> Key {
         What::Settings(p) => ("settings".into(), format!("{p:?}")),
         What::Tip(_) => ("tip".into(), String::new()),
         What::DesktopBox(id) => (format!("deskbox:{id}"), String::new()),
+        What::DesktopPicker(id) => (format!("deskpick:{id}"), String::new()),
+        What::DesktopRename(id) => (format!("deskren:{id}"), String::new()),
         w => (format!("{w:?}"), String::new()),
     };
     Key { shell, content }
@@ -229,6 +235,8 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Settings(_) => (settings::W.min(ctx.w - 24.0), settings::H.min(ctx.h - 90.0)),
         What::Welcome(_) => welcome::SIZE,
         What::DesktopBox(id) => desktop::size(st, *id),
+        What::DesktopPicker(_) => desktop::picker_size(ctx),
+        What::DesktopRename(_) => desktop::RENAME_SIZE,
     }
 }
 
@@ -245,7 +253,7 @@ fn swatch(t: &str) -> Option<smooth_core::color::Color> {
 pub fn radius(st: &State, what: &What, (w, h): (f32, f32)) -> f32 {
     let round = match what {
         What::Island(_) => (w.min(h) / 2.0).min(24.0),
-        What::Menu(_) | What::Widget(smooth_core::config::Island::Tray) | What::DesktopBox(_) => 18.0,
+        What::Menu(_) | What::Widget(smooth_core::config::Island::Tray) | What::DesktopBox(_) | What::DesktopPicker(_) | What::DesktopRename(_) => 18.0,
         What::Carried(_) => 15.0,
         What::Tip(_) => 11.0,
         What::Widget(_) | What::Weather | What::Calendar | What::Windows(_) | What::Note => 24.0,
@@ -282,6 +290,8 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Settings(p) => settings::draw(ui, *p),
         What::Welcome(n) => welcome::draw(ui, *n),
         What::DesktopBox(id) => desktop::draw_box(ui, *id),
+        What::DesktopPicker(id) => desktop::draw_picker(ui, *id),
+        What::DesktopRename(id) => desktop::draw_rename(ui, *id),
     }
 }
 
@@ -300,6 +310,7 @@ pub fn body(ui: &mut Ui, w: &What) {
         What::Menu(m) => menu::body(ui, m),
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::body(ui, w),
         What::DesktopBox(id) => desktop::body_box(ui, *id),
+        What::DesktopPicker(id) => desktop::body_picker(ui, *id),
         _ => {}
     }
 }

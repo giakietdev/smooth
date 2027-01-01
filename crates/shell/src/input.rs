@@ -1477,6 +1477,8 @@ impl App {
             What::Switcher => Some(Field::Filter),
             What::Clips => Some(Field::Clips),
             What::Settings(_) => Some(Field::Find),
+            What::DesktopPicker(_) => Some(Field::DesktopSearch),
+            What::DesktopRename(_) => Some(Field::DesktopTitle),
             _ => None,
         }
     }
@@ -1647,6 +1649,7 @@ impl App {
             Field::Town => self.later(Tick::Towns, 350),
             Field::Filter => self.filter_switcher(),
             Field::Clips => self.first_clip(),
+            Field::DesktopSearch => self.dirty |= topic::VIEW | topic::EDIT,
             _ => {}
         }
     }
@@ -1691,6 +1694,10 @@ impl App {
                         self.st.drafts.insert(f, TextBox::default());
                         self.dirty |= topic::EDIT;
                         self.edited(f);
+                    }
+                    Some(Field::DesktopTitle) => {
+                        self.st.drafts.remove(&Field::DesktopTitle);
+                        self.close(true);
                     }
                     Some(Field::WifiPassword) => {
                         self.set_field(None);
@@ -2628,7 +2635,7 @@ fn at_end(t: &TextBox) -> bool {
 
 /// Fields whose results update live as the user types, including during IME composition.
 fn live_field(f: Field) -> bool {
-    matches!(f, Field::Search | Field::Filter | Field::Clips | Field::Find)
+    matches!(f, Field::Search | Field::Filter | Field::Clips | Field::Find | Field::DesktopSearch)
 }
 
 /// The result and the button that opens it have the same action, but different roles.

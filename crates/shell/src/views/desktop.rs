@@ -1,8 +1,30 @@
-//! Desktop Glass Folders view (Milestone A: header, collapse/delete, icon grid).
+//! Desktop Glass Folders views: box chrome/grid, searchable app picker, and rename popover.
 use crate::state::*;
 use crate::ui::*;
 use smooth_core::desktop::{grid_cols, grid_content_h, path_label, DesktopItem, BODY_PAD, DEFAULT_H, DEFAULT_W, HEADER_H, MIN_H, MIN_W, TILE_H};
+use smooth_core::i18n::tr;
 use smooth_core::rect;
+use smooth_core::search;
+
+pub const RENAME_SIZE: (f32, f32) = (280.0, 96.0);
+const PICKER_ROW: f32 = 40.0;
+
+pub fn picker_size(ctx: Ctx) -> (f32, f32) {
+    (360.0_f32.min((ctx.w - 24.0).max(240.0)), 440.0_f32.min((ctx.h - 90.0).max(240.0)))
+}
+
+/// Filter and rank installed apps for the desktop box picker using accent-insensitive `search::fold`/`score`.
+pub fn filter_apps<'a>(apps: &'a [smooth_platform::apps::App], query: &str) -> Vec<&'a smooth_platform::apps::App> {
+    let q = query.trim();
+    if q.is_empty() {
+        let mut all: Vec<_> = apps.iter().collect();
+        all.sort_by_key(|a| search::plain(&a.name));
+        return all;
+    }
+    let mut ranked: Vec<_> = apps.iter().filter_map(|a| Some((search::score(q, &a.name)?, a))).collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| search::plain(&a.1.name).cmp(&search::plain(&b.1.name))));
+    ranked.into_iter().map(|(_, a)| a).collect()
+}
 
 /// Bilingual helper for Desktop Folders strings not yet in the 39 upstream `lang/*.txt` catalogs.
 /// Keeps `catalogs_are_whole` and `everything_has_a_translation` green without modifying upstream locale files.
@@ -36,6 +58,8 @@ pub fn draw_box(ui: &mut Ui, id: u32) {
     let col_r = controls.cut_right(28.0).center(26.0, 26.0);
     let (gl, tip) = if b.collapsed { (g::DOWN, desk_text("Expand", "Mở rộng")) } else { (g::UP, desk_text("Collapse", "Thu gọn")) };
     ui.icon_button(col_r, gl, tip, Act::DesktopToggleCollapse(id));
+    let add_r = controls.cut_right(28.0).center(26.0, 26.0);
+    ui.icon_button(add_r, g::ADD, desk_text("Add apps", "Thêm ứng dụng"), Act::DesktopOpenPicker(id));
     if ui.st.cfg.desktop.locked {
         let lock_r = controls.cut_right(24.0).center(22.0, 22.0);
         ui.p.icon(g::LOCK, lock_r, 12.0, ui.c.dim);
@@ -98,6 +122,64 @@ pub fn body_box(ui: &mut Ui, id: u32) {
     }
 }
 
+pub fn draw_picker(ui: &mut Ui, box_id: u32) {
+    let mut a = ui.p.area().inset(14.0, 12.0);
+    let mut head = a.cut_top(34.0);
+    ui.icon_button(head.cut_right(30.0).center(28.0, 28.0), g::CLOSE, tr("Close"), Act::Close);
+    ui.text(desk_text("Add apps", "Thêm ứng dụng"), head, 15.0, 600, ui.c.text);
+    a.cut_top(6.0);
+    ui.field(a.cut_top(34.0), Field::DesktopSearch, desk_text("Search apps…", "Tìm ứng dụng…"), Some(g::SEARCH), 13.0);
+    a.cut_top(8.0);
+    let matched = filter_apps(&ui.st.apps, ui.st.draft(Field::DesktopSearch));
+    if matched.is_empty() {
+        ui.center(desk_text("No matching apps", "Không tìm thấy ứng dụng"), a, 12.5, 400, ui.c.dim);
+        return;
+    }
+    let total = (matched.len() as f32 * PICKER_ROW).max(a.h);
+    ui.out.body = Some((a, total));
+    let _ = box_id;
+}
+
+pub fn body_picker(ui: &mut Ui, box_id: u32) {
+    let matched = filter_apps(&ui.st.apps, ui.st.draft(Field::DesktopSearch));
+    let existing = ui.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id);
+    let area = ui.p.area();
+    for (i, app) in matched.iter().enumerate() {
+        let row = rect(area.x, area.y + i as f32 * PICKER_ROW, area.w, PICKER_ROW).inset(0.0, 2.0);
+        if !ui.p.sees(row) {
+            continue;
+        }
+        let checked = existing.is_some_and(|b| b.items.iter().any(|it| matches!(it, DesktopItem::App { id } if id.eq_ignore_ascii_case(&app.id))));
+        if checked {
+            ui.chosen(row, 10.0, 0.14);
+        }
+        let mut q = row.inset(10.0, 0.0);
+        let icon_r = q.cut_left(24.0).center(22.0, 22.0);
+        ui.picture(&IconRef::App(app.id.clone()), icon_r);
+        q.cut_left(10.0);
+        let check_r = q.cut_right(24.0);
+        if checked {
+            ui.p.icon(g::CHECK, check_r, 14.0, ui.c.accent);
+        }
+        q.cut_right(4.0);
+        ui.text(&app.name, q, 13.0, if checked { 600 } else { 400 }, ui.c.text);
+        ui.spot(row, &app.name, 10.0, Act::DesktopToggleApp(box_id, app.id.clone())).role = Role::Toggle(checked);
+    }
+}
+
+pub fn draw_rename(ui: &mut Ui, _box_id: u32) {
+    let mut a = ui.p.area().inset(14.0, 10.0);
+    let mut head = a.cut_top(28.0);
+    ui.icon_button(head.cut_right(26.0).center(24.0, 24.0), g::CLOSE, tr("Close"), Act::Close);
+    ui.text(desk_text("Rename box", "Đổi tên khung"), head, 13.5, 600, ui.c.text);
+    a.cut_top(8.0);
+    let mut row = a.cut_top(34.0);
+    let save_r = row.cut_right(36.0).center(34.0, 34.0);
+    ui.button(save_r, Some(g::CHECK), "", Kind::Primary, Act::Submit(Field::DesktopTitle));
+    row.cut_right(8.0);
+    ui.field(row, Field::DesktopTitle, desk_text("Box name", "Tên khung"), None, 13.0);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,5 +189,22 @@ mod tests {
         assert_eq!(desk_text_for("vi", "New desktop box", "Tạo khung trên màn hình nền"), "Tạo khung trên màn hình nền");
         assert_eq!(desk_text_for("en", "New desktop box", "Tạo khung trên màn hình nền"), "New desktop box");
         assert_eq!(desk_text_for("ja", "Collapse", "Thu gọn"), "Collapse");
+    }
+
+    #[test]
+    fn filter_apps_supports_vietnamese_accent_free_search_and_empty_sort() {
+        let app = |id: &str, name: &str| smooth_platform::apps::App { id: id.into(), name: name.into(), ..Default::default() };
+        let apps = vec![app("z", "Zalo"), app("c", "Cốc Cốc"), app("s", "Cài đặt"), app("v", "Visual Studio Code")];
+        let all: Vec<&str> = filter_apps(&apps, "").into_iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(all, vec!["Cài đặt", "Cốc Cốc", "Visual Studio Code", "Zalo"]);
+
+        let coc: Vec<&str> = filter_apps(&apps, "coc").into_iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(coc, vec!["Cốc Cốc"]);
+
+        let settings: Vec<&str> = filter_apps(&apps, "cai dat").into_iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(settings, vec!["Cài đặt"]);
+
+        let vsc: Vec<&str> = filter_apps(&apps, "vsc").into_iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(vsc, vec!["Visual Studio Code"]);
     }
 }
