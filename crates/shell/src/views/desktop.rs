@@ -71,6 +71,13 @@ pub fn draw_box(ui: &mut Ui, id: u32) {
     let title = if b.title.trim().is_empty() { desk_text("Desktop", "Màn hình nền") } else { b.title.as_str() };
     ui.text(title, controls, 13.5, 600, ui.c.text);
 
+    let drop_vis = ui.st.desk_drop.as_ref().filter(|d| d.target_box == id);
+    if drop_vis.is_some() {
+        let full = ui.p.area();
+        let rad = crate::views::radius(ui.st, &What::DesktopBox(id), (full.w, full.h));
+        ui.p.stroke(full.inset(1.0, 1.0), (rad - 1.0).max(0.0), 2.0, ui.c.accent);
+    }
+
     if b.collapsed {
         return;
     }
@@ -84,7 +91,10 @@ pub fn draw_box(ui: &mut Ui, id: u32) {
     }
     let body = a.inset(BODY_PAD, BODY_PAD);
     if b.items.is_empty() {
-        ui.center(desk_text("No items yet", "Chưa có mục nào"), body, 12.5, 400, ui.c.dim);
+        if drop_vis.and_then(|d| d.insert_slot).is_some() {
+            ui.p.fill(rect(body.x + 2.0, body.y + 8.0, 3.0, TILE_H - 16.0), 1.5, ui.c.accent);
+        }
+        ui.center(desk_text("Drop files here or click + to add", "Kéo thả file hoặc bấm + để thêm"), body, 12.5, 400, ui.c.dim);
         return;
     }
     let cols = grid_cols(body.w);
@@ -100,12 +110,17 @@ pub fn body_box(ui: &mut Ui, id: u32) {
     let area = ui.p.area();
     let cols = grid_cols(area.w);
     let cell_w = area.w / cols as f32;
+    let drop_vis = ui.st.desk_drop.as_ref();
+    let dragging = drop_vis.and_then(|d| d.dragging);
     for (idx, item) in b.items.iter().enumerate() {
         let row = idx / cols;
         let col = idx % cols;
         let cell = rect(area.x + col as f32 * cell_w, area.y + row as f32 * TILE_H, cell_w, TILE_H);
         if !ui.p.sees(cell) {
             continue;
+        }
+        if dragging == Some((id, idx)) {
+            ui.p.stroke(cell.inset(4.0, 4.0), 10.0, 1.0, ui.c.faint);
         }
         let icon_r = rect(cell.cx() - 18.0, cell.y + 10.0, 36.0, 36.0);
         let label_r = rect(cell.x + 4.0, cell.y + 52.0, (cell.w - 8.0).max(1.0), 30.0);
@@ -117,8 +132,21 @@ pub fn body_box(ui: &mut Ui, id: u32) {
             }
         };
         ui.picture(&icon, icon_r);
-        ui.center(&name, label_r, 11.5, 400, ui.c.text);
+        ui.center(&name, label_r, 11.5, 400, if dragging == Some((id, idx)) { ui.c.faint } else { ui.c.text });
         ui.spot(cell.inset(2.0, 2.0), &name, 10.0, Act::DesktopOpenItem(id, idx)).tip = Some(name.clone());
+    }
+    if let Some(slot) = drop_vis.filter(|d| d.target_box == id).and_then(|d| d.insert_slot) {
+        let (bar_x, bar_y) = if slot < b.items.len() {
+            let r = slot / cols;
+            let c = slot % cols;
+            (area.x + c as f32 * cell_w + 1.0, area.y + r as f32 * TILE_H + 8.0)
+        } else {
+            let last = b.items.len() - 1;
+            let r = last / cols;
+            let c = last % cols;
+            (area.x + (c + 1) as f32 * cell_w - 4.0, area.y + r as f32 * TILE_H + 8.0)
+        };
+        ui.p.fill(rect(bar_x, bar_y, 3.0, TILE_H - 16.0), 1.5, ui.c.accent);
     }
 }
 

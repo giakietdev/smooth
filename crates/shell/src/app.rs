@@ -2326,6 +2326,9 @@ impl App {
         for s in &self.screens {
             crate::drop::accept(s.input);
         }
+        for d in &self.desks {
+            crate::drop::accept(d.input);
+        }
         self.st.monitor = self.screens.first().map_or(0, |s| s.m.id);
         self.st.main = self.st.monitor;
         self.st.bars = self.screens.iter().map(|s| s.m.id).collect();
@@ -2397,6 +2400,7 @@ impl App {
         self.st.start_folder = None;
         self.cancel(Tick::StartGroup);
         self.st.tray_drag = None;
+        self.st.desk_drop = None;
         self.gfx.recover();
         if self.build().is_ok() {
             if self.failed >= GIVE_BACK {

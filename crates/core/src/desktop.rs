@@ -284,6 +284,22 @@ pub fn move_item_between(src: &mut Vec<DesktopItem>, from: usize, dst: &mut Vec<
     true
 }
 
+/// Move `src_idx` from `src_box` into `dst_box` at `dst_slot`, rejecting same-box, missing boxes, OOB, or duplicates.
+pub fn transfer_box_item(boxes: &mut [DesktopBox], src_box: u32, src_idx: usize, dst_box: u32, dst_slot: usize) -> bool {
+    if src_box == dst_box {
+        return false;
+    }
+    let Some(si) = boxes.iter().position(|b| b.id == src_box) else { return false };
+    let Some(di) = boxes.iter().position(|b| b.id == dst_box) else { return false };
+    if si < di {
+        let (left, right) = boxes.split_at_mut(di);
+        move_item_between(&mut left[si].items, src_idx, &mut right[0].items, dst_slot)
+    } else {
+        let (left, right) = boxes.split_at_mut(si);
+        move_item_between(&mut right[0].items, src_idx, &mut left[di].items, dst_slot)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,6 +397,18 @@ mod tests {
         assert_eq!(b.len(), 2);
         assert_eq!(remove_item(&mut b, 99), None);
         assert!(remove_item(&mut b, 1).is_some());
+
+        let mut boxes = vec![
+            DesktopBox { id: 1, items: vec![DesktopItem::App { id: "a".into() }, DesktopItem::App { id: "b".into() }], ..Default::default() },
+            DesktopBox { id: 2, items: vec![DesktopItem::App { id: "b".into() }], ..Default::default() },
+        ];
+        assert!(!transfer_box_item(&mut boxes, 1, 0, 1, 1), "same box rejected");
+        assert!(!transfer_box_item(&mut boxes, 1, 1, 2, 0), "duplicate in destination rejected");
+        assert!(!transfer_box_item(&mut boxes, 1, 9, 2, 0), "oob rejected");
+        assert!(!transfer_box_item(&mut boxes, 1, 0, 99, 0), "missing box rejected");
+        assert!(transfer_box_item(&mut boxes, 1, 0, 2, 0));
+        assert_eq!(boxes[0].items, vec![DesktopItem::App { id: "b".into() }]);
+        assert_eq!(boxes[1].items, vec![DesktopItem::App { id: "a".into() }, DesktopItem::App { id: "b".into() }]);
     }
 
     #[test]

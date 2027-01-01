@@ -848,7 +848,13 @@ impl App {
             Act::DesktopOpenItem(box_id, idx) => {
                 let item = self.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id).and_then(|b| b.items.get(idx)).cloned();
                 match item {
-                    Some(smooth_core::desktop::DesktopItem::App { id }) => self.launch(id, false),
+                    Some(smooth_core::desktop::DesktopItem::App { id }) => {
+                        if win::held(VK_SHIFT) {
+                            self.launch(id, false);
+                        } else {
+                            self.show(&id);
+                        }
+                    }
                     Some(smooth_core::desktop::DesktopItem::Path { path, .. }) => {
                         let tools = self.st.cfg.tools.clone();
                         util::thread("open", move || launch(&tools, &path));

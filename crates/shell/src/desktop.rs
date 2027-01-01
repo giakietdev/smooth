@@ -6,9 +6,10 @@ use crate::ui::{Ctx, Spot};
 use crate::views;
 use crate::win;
 use smooth_compose::parts::Lens;
+use smooth_compose::play::Held;
 use smooth_compose::{Backdrop, Bitmap, Gfx, GlassStyle, Layer};
 use smooth_core::config::Edge;
-use smooth_core::desktop::{clamp_box, HEADER_H, MIN_W};
+use smooth_core::desktop::{clamp_box, grid_cols, slot_at, BODY_PAD, HEADER_H, MIN_W, TILE_W};
 use smooth_core::{rect, Rect};
 use smooth_motion::Motion;
 use smooth_platform::util::Monitor;
@@ -50,6 +51,7 @@ pub struct DeskLayer {
     pub boxes: HashMap<u32, Surface>,
     order: Vec<u32>,
     region: Vec<(i32, i32, i32, i32, i32)>,
+    held: Option<Held>,
     shown: bool,
 }
 
@@ -86,6 +88,7 @@ impl DeskLayer {
             boxes: HashMap::new(),
             order: vec![],
             region: vec![],
+            held: None,
             shown: false,
         })
     }
@@ -292,6 +295,55 @@ impl DeskLayer {
         self.boxes.get(&box_id).map(|s| s.rect)
     }
 
+    /// Compute the desktop box and grid insertion slot under monitor-relative DIP `(x, y)`.
+    pub fn drop_slot(&self, st: &State, x: f32, y: f32) -> Option<(u32, Option<usize>)> {
+        for id in self.order.iter().rev() {
+            let Some(s) = self.boxes.get(id) else { continue };
+            let Some((lx, ly)) = s.local(x, y) else { continue };
+            let Some(b) = st.cfg.desktop.boxes.iter().find(|b| b.id == *id) else { continue };
+            if b.collapsed {
+                return Some((*id, Some(b.items.len())));
+            }
+            let body_w = (s.rect.w - 2.0 * BODY_PAD).max(1.0);
+            let cols = grid_cols(body_w);
+            let cell_w = body_w / cols as f32;
+            let rel_x = (lx - BODY_PAD).max(0.0) * (TILE_W / cell_w);
+            let rel_y = (ly - HEADER_H - BODY_PAD).max(0.0) + s.page.body_scroll();
+            return Some((*id, Some(slot_at(rel_x, rel_y, cols, b.items.len()))));
+        }
+        None
+    }
+
+    /// Show a floating icon under the desktop pointer while dragging an item between slots or boxes.
+    pub fn hold(&mut self, motion: Motion, b: &Bitmap, size: (f32, f32), at: (i32, i32)) -> Result<()> {
+        if !self.shown {
+            return Ok(());
+        }
+        let k = self.scale;
+        let (x, y, pad) = (at.0 - self.m.x, at.1 - self.m.y, (size.0.max(size.1) * k) as i32 + 40);
+        let inside = x > -pad && x < self.m.w + pad && y > -pad && y < self.m.h + pad;
+        if !inside {
+            self.let_go();
+            return Ok(());
+        }
+        if self.held.is_none() {
+            let (w, h) = ((size.0 * k).round(), (size.1 * k).round());
+            let v = Held::new(&self.gfx, b, (w, h), (w / 2.0, h * 0.5), k, motion.follow())?;
+            self.root.Children()?.InsertAtTop(&v.root)?;
+            self.held = Some(v);
+        }
+        if let Some(v) = &self.held {
+            v.at(x as f32, y as f32)?;
+        }
+        Ok(())
+    }
+
+    pub fn let_go(&mut self) {
+        if let Some(v) = self.held.take() {
+            let _ = self.root.Children().and_then(|c| c.Remove(&v.root));
+        }
+    }
+
     pub fn spot(&self, box_id: u32, p: Place) -> Option<(&Spot, Rect)> {
         let s = self.boxes.get(&box_id)?;
         Some((s.page.spot(p)?, s.page.place(p)?.offset(s.rect.x, s.rect.y)))
@@ -316,6 +368,7 @@ impl DeskLayer {
 
 impl Drop for DeskLayer {
     fn drop(&mut self) {
+        crate::drop::refuse(self.input);
         win::destroy(self.input);
         win::destroy(self.show);
     }

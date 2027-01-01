@@ -77,6 +77,15 @@ pub enum Grab {
         place: Place,
         label: String,
         button: Button,
+        x: f32,
+        y: f32,
+        item: Option<usize>,
+    },
+    /// Dragging a Desktop Glass Folder item to reorder or transfer to another box.
+    DeskItem {
+        win: isize,
+        src_box: u32,
+        src_idx: usize,
     },
     /// Dragging a Desktop Glass Folder by its header.
     DeskMove {
@@ -143,6 +152,7 @@ const APP_DRAG: f32 = 5.0;
 const GROUP_DELAY: u64 = 220;
 const ISLAND_DRAG: f32 = 9.0;
 const TAKE_DRAG: f32 = 6.0;
+const DESK_ITEM_DRAG: f32 = 6.0;
 /// A click on a preview may be a hurried one.
 const WINDOW_DRAG: f32 = 14.0;
 /// How long the pill shows the volume or the brightness.
@@ -271,6 +281,17 @@ impl App {
                         }
                     }
                 }
+                Grab::DeskPress { win, box_id, place, button: Button::Left, x: px, y: py, item: Some(idx), .. } if *win == h => {
+                    if (x - px).hypot(y - py) > DESK_ITEM_DRAG {
+                        let (box_id, place, idx) = (*box_id, *place, *idx);
+                        let _ = self.desks[dn].with(&self.st, self.motion, box_id, |cx, s| s.page.press(cx, place, None));
+                        self.grab = Grab::DeskItem { win: h, src_box: box_id, src_idx: idx };
+                        self.drag_desk_item(sx, sy);
+                    }
+                }
+                Grab::DeskItem { win, .. } if *win == h => {
+                    self.drag_desk_item(sx, sy);
+                }
                 _ => {}
             }
             return;
@@ -383,12 +404,38 @@ impl App {
                 }
             }
             Grab::Island(i, grip) => self.drag_island(n, *i, at - grip),
-            Grab::Window | Grab::Beside | Grab::DeskPress { .. } | Grab::DeskMove { .. } | Grab::DeskResize { .. } => {}
+            Grab::Window | Grab::Beside | Grab::DeskPress { .. } | Grab::DeskMove { .. } | Grab::DeskResize { .. } | Grab::DeskItem { .. } => {}
             Grab::Tray => self.drag_tray(),
             Grab::Sheet(from, was) => {
                 let by = (was.0 + x - from.0, was.1 + y - from.1);
                 self.st.settings_at = self.screens[n].move_settings(&self.st, self.motion, by);
             }
+        }
+    }
+
+    /// Follow the pointer while dragging an item inside or across Desktop Glass Folders (including across monitors).
+    fn drag_desk_item(&mut self, sx: i32, sy: i32) {
+        let Grab::DeskItem { src_box, src_idx, .. } = self.grab else { return };
+        let icon = self.st.cfg.desktop.boxes.iter().find(|b| b.id == src_box).and_then(|b| b.items.get(src_idx)).and_then(|item| match item {
+            smooth_core::desktop::DesktopItem::App { id } => self.st.app_icon(id),
+            smooth_core::desktop::DesktopItem::Path { path, .. } => self.st.icon(path),
+        });
+        if let Some(b) = icon {
+            for d in &mut self.desks {
+                let _ = d.hold(self.motion, &b, (36.0, 36.0), (sx, sy));
+            }
+        }
+        let target = self.desks.iter().find(|d| (d.m.x..d.m.x + d.m.w).contains(&sx) && (d.m.y..d.m.y + d.m.h).contains(&sy)).and_then(|d| {
+            let (x, y) = d.desktop_point(sx, sy);
+            d.drop_slot(&self.st, x, y)
+        });
+        let next = Some(match target {
+            Some((target_box, insert_slot)) => DeskDropVisual { target_box, insert_slot, dragging: Some((src_box, src_idx)) },
+            None => DeskDropVisual { target_box: 0, insert_slot: None, dragging: Some((src_box, src_idx)) },
+        });
+        if self.st.desk_drop != next {
+            self.st.desk_drop = next;
+            self.dirty |= topic::DESKTOP;
         }
     }
 
@@ -751,9 +798,13 @@ impl App {
                     }
                     Some((box_id, crate::desktop::DeskZone::Spot(place))) => {
                         if let Some((spot, _)) = self.desks[dn].spot(box_id, place).map(|(s, r)| (s.clone(), r)) {
+                            let item = match spot.act {
+                                Act::DesktopOpenItem(_, idx) => Some(idx),
+                                _ => None,
+                            };
                             let _ = self.desks[dn].with(&self.st, self.motion, box_id, |cx, s| s.page.press(cx, place, Some((x - s.rect.x, y - s.rect.y))));
                             win::capture(Some(h));
-                            self.grab = Grab::DeskPress { win: h, box_id, place, label: spot.label, button };
+                            self.grab = Grab::DeskPress { win: h, box_id, place, label: spot.label, button, x, y, item };
                         }
                     }
                     _ => {}
@@ -916,17 +967,45 @@ impl App {
 
     fn release(&mut self, h: isize, button: Button, sx: i32, sy: i32) {
         if let Some(dn) = self.desk_index(h) {
+            if matches!(self.grab, Grab::DeskItem { .. }) {
+                self.drag_desk_item(sx, sy);
+            }
             let (x, y) = self.desks[dn].desktop_point(sx, sy);
             let monitor = self.desks[dn].m.id;
             let grab = std::mem::replace(&mut self.grab, Grab::None);
             win::capture(None);
             match grab {
-                Grab::DeskPress { win, box_id, place, label, button: b } => {
+                Grab::DeskPress { win, box_id, place, label, button: b, .. } => {
                     let _ = self.desks[dn].with(&self.st, self.motion, box_id, |cx, s| s.page.press(cx, place, None));
                     if win == h && b == button && self.desks[dn].hit(x, y) == Some((box_id, Some(place))) {
                         if let Some((spot, from)) = self.desks[dn].spot(box_id, place).map(|(s, r)| (s.clone(), r)) {
                             if spot.label == label {
                                 self.act(spot.act, At { monitor, slot: Slot::Pop, from, x, y });
+                            }
+                        }
+                    }
+                }
+                Grab::DeskItem { src_box, src_idx, .. } => {
+                    for d in &mut self.desks {
+                        d.let_go();
+                    }
+                    let vis = self.st.desk_drop.take();
+                    self.dirty |= topic::DESKTOP;
+                    if button == Button::Left {
+                        if let Some(DeskDropVisual { target_box, insert_slot, .. }) = vis.filter(|v| v.target_box != 0) {
+                            if target_box == src_box {
+                                if let Some(slot) = insert_slot {
+                                    self.set(|c| {
+                                        if let Some(b) = c.desktop.boxes.iter_mut().find(|b| b.id == src_box) {
+                                            smooth_core::desktop::move_item_within(&mut b.items, src_idx, slot);
+                                        }
+                                    });
+                                }
+                            } else {
+                                let slot = insert_slot.unwrap_or(usize::MAX);
+                                self.set(|c| {
+                                    smooth_core::desktop::transfer_box_item(&mut c.desktop.boxes, src_box, src_idx, target_box, slot);
+                                });
                             }
                         }
                     }
@@ -1094,6 +1173,14 @@ impl App {
                 if self.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id).is_some_and(|b| (b.w, b.h) != orig) {
                     self.unsaved.config = true;
                     self.after(Tick::Save, 400);
+                    self.dirty |= topic::DESKTOP;
+                }
+            }
+            Grab::DeskItem { .. } => {
+                for d in &mut self.desks {
+                    d.let_go();
+                }
+                if self.st.desk_drop.take().is_some() {
                     self.dirty |= topic::DESKTOP;
                 }
             }
@@ -2476,6 +2563,40 @@ impl App {
     // Dragging from other programs.
 
     pub fn dragged(&mut self, h: isize, load: Load, at: Option<(i32, i32)>) {
+        if let Some(dn) = self.desk_index(h) {
+            match at {
+                Some((sx, sy)) if matches!(load, Load::Files | Load::Programs) => {
+                    self.last = (sx, sy);
+                    let (x, y) = self.desks[dn].desktop_point(sx, sy);
+                    let hit = self.desks[dn].hit(x, y).map(|(id, _)| id);
+                    drop::hint(hit.map(|id| {
+                        let title = self
+                            .st
+                            .cfg
+                            .desktop
+                            .boxes
+                            .iter()
+                            .find(|b| b.id == id)
+                            .filter(|b| !b.title.trim().is_empty())
+                            .map(|b| b.title.as_str())
+                            .unwrap_or_else(|| crate::views::desktop::desk_text("Desktop", "Màn hình nền"));
+                        Hint { does: Does::Link, text: format!("{} {title}", crate::views::desktop::desk_text("Add to", "Thêm vào")) }
+                    }));
+                    let next = hit.map(|target_box| DeskDropVisual { target_box, insert_slot: None, dragging: None });
+                    if self.st.desk_drop != next {
+                        self.st.desk_drop = next;
+                        self.dirty |= topic::DESKTOP;
+                    }
+                }
+                _ => {
+                    drop::hint(None);
+                    if self.st.desk_drop.take().is_some() {
+                        self.dirty |= topic::DESKTOP;
+                    }
+                }
+            }
+            return;
+        }
         let Some(n) = self.index(h) else { return };
         match at {
             Some((sx, sy)) => {
@@ -2533,6 +2654,23 @@ impl App {
     }
     pub fn dropped(&mut self, h: isize, load: Load, at: (i32, i32), files: Vec<String>, pictures: Vec<Vec<u8>>, text: Option<String>) {
         use smooth_core::stash::StashKind;
+        if let Some(dn) = self.desk_index(h) {
+            drop::hint(None);
+            if self.st.desk_drop.take().is_some() {
+                self.dirty |= topic::DESKTOP;
+            }
+            if matches!(load, Load::Files | Load::Programs) && !files.is_empty() {
+                let (x, y) = self.desks[dn].desktop_point(at.0, at.1);
+                if let Some((box_id, _)) = self.desks[dn].hit(x, y) {
+                    self.set(|c| {
+                        if let Some(b) = c.desktop.boxes.iter_mut().find(|b| b.id == box_id) {
+                            smooth_core::desktop::add_paths(&mut b.items, &files);
+                        }
+                    });
+                }
+            }
+            return;
+        }
         let goal = self.index(h).and_then(|n| {
             let (x, y) = self.screens[n].desktop_point(at.0, at.1);
             self.goal(n, x, y, load)

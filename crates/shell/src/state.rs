@@ -619,6 +619,17 @@ impl TrayDrag {
     }
 }
 
+/// Live visual feedback while dragging files or icons over Desktop Glass Folders.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeskDropVisual {
+    /// Box currently highlighted as drop target (`0` when hovering outside all boxes).
+    pub target_box: u32,
+    /// Optional grid insertion slot (`0..=items.len()`) during internal item drag.
+    pub insert_slot: Option<usize>,
+    /// Source `(box_id, item_idx)` currently being dragged internally.
+    pub dragging: Option<(u32, usize)>,
+}
+
 pub struct State {
     pub cfg: Config,
     pub look: os::util::SystemLook,
@@ -742,6 +753,7 @@ pub struct State {
     pub bright: Option<u8>,
     pub tray: Vec<os::tray::Icon>,
     pub tray_drag: Option<TrayDrag>,
+    pub desk_drop: Option<DeskDropVisual>,
 
     pub weather: Option<Weather>,
     /// The day whose hours the weather shows.
@@ -946,6 +958,7 @@ impl State {
             bright: None,
             tray: vec![],
             tray_drag: None,
+            desk_drop: None,
             weather: None,
             forecast: 0,
             towns: vec![],

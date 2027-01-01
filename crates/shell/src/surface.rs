@@ -485,6 +485,9 @@ fn ring_spring(follow: Option<Spring>, has_thumbs: bool) -> Option<Spring> {
 }
 
 impl Page {
+    pub fn body_scroll(&self) -> f32 {
+        self.body.as_ref().map_or(0.0, |b| b.scroll)
+    }
     fn new(cx: &Cx, glass: &Glass) -> Result<Page> {
         let c = &cx.gfx.compositor;
         let (root, above) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?);
