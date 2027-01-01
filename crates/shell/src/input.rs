@@ -2873,6 +2873,20 @@ fn switch_filter_char(c: char, has_text: bool) -> Option<String> {
         None
     }
 }
+fn move_desktop_box(cursor: (f32, f32), grip: (f32, f32), size: (f32, f32), work: Rect, step: f32, collapsed: bool) -> (f32, f32) {
+    let nx = smooth_core::desktop::snap(cursor.0 - grip.0, step);
+    let ny = smooth_core::desktop::snap(cursor.1 - grip.1, step);
+    let r = smooth_core::desktop::clamp_box(rect(nx, ny, size.0, size.1), work, collapsed);
+    (r.x, r.y)
+}
+
+fn resize_desktop_box(pos: (f32, f32), orig_size: (f32, f32), start: (f32, f32), cursor: (f32, f32), work: Rect, step: f32) -> (f32, f32) {
+    let max_w = (work.right() - pos.0).max(smooth_core::desktop::MIN_W);
+    let max_h = (work.bottom() - pos.1).max(smooth_core::desktop::MIN_H);
+    let nw = smooth_core::desktop::snap((orig_size.0 + cursor.0 - start.0).max(smooth_core::desktop::MIN_W), step).clamp(smooth_core::desktop::MIN_W, max_w);
+    let nh = smooth_core::desktop::snap((orig_size.1 + cursor.1 - start.1).max(smooth_core::desktop::MIN_H), step).clamp(smooth_core::desktop::MIN_H, max_h);
+    (nw.round(), nh.round())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3053,19 +3067,4 @@ mod tests {
         let max_edge = resize_desktop_box((1600.0, 900.0), (300.0, 160.0), (1900.0, 1060.0), (2400.0, 1500.0), work, 12.0);
         assert_eq!(max_edge, (320.0, 180.0), "resize clamps to work right/bottom without drifting origin");
     }
-}
-
-fn move_desktop_box(cursor: (f32, f32), grip: (f32, f32), size: (f32, f32), work: Rect, step: f32, collapsed: bool) -> (f32, f32) {
-    let nx = smooth_core::desktop::snap(cursor.0 - grip.0, step);
-    let ny = smooth_core::desktop::snap(cursor.1 - grip.1, step);
-    let r = smooth_core::desktop::clamp_box(rect(nx, ny, size.0, size.1), work, collapsed);
-    (r.x, r.y)
-}
-
-fn resize_desktop_box(pos: (f32, f32), orig_size: (f32, f32), start: (f32, f32), cursor: (f32, f32), work: Rect, step: f32) -> (f32, f32) {
-    let max_w = (work.right() - pos.0).max(smooth_core::desktop::MIN_W);
-    let max_h = (work.bottom() - pos.1).max(smooth_core::desktop::MIN_H);
-    let nw = smooth_core::desktop::snap((orig_size.0 + cursor.0 - start.0).max(smooth_core::desktop::MIN_W), step).clamp(smooth_core::desktop::MIN_W, max_w);
-    let nh = smooth_core::desktop::snap((orig_size.1 + cursor.1 - start.1).max(smooth_core::desktop::MIN_H), step).clamp(smooth_core::desktop::MIN_H, max_h);
-    (nw.round(), nh.round())
 }
