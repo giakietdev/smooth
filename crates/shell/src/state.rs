@@ -191,6 +191,8 @@ pub enum Field {
 pub enum Slide {
     Volume,
     Brightness(isize),
+    /// Brightness of a single screen inside the per-monitor subpanel, ignoring `quick.all_screens`.
+    BrightnessOne(isize),
     App(String),
     Seek,
     Tint,
@@ -364,6 +366,7 @@ pub enum Act {
     Forget(String),
     Output(String),
     Mixer,
+    BrightnessList,
     Mute,
     MuteApp(String, bool),
     /// Mute all microphones, or none.
@@ -665,6 +668,7 @@ pub struct State {
     pub levels: [f32; os::audio::BANDS],
     pub sound: os::audio::Sound,
     pub mixer: bool,
+    pub brightness_open: bool,
     pub net: os::net::Net,
     pub battery: Option<os::power::Battery>,
     /// Not 0 while Windows saves energy, see `Ev::Saver`.
@@ -887,6 +891,7 @@ impl State {
             levels: Default::default(),
             sound: Default::default(),
             mixer: false,
+            brightness_open: false,
             net: Default::default(),
             battery: None,
             saver: 0,

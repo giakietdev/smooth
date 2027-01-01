@@ -355,6 +355,12 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             st.cfg.quick.percent = true;
             What::Quick(Quick::Main)
         }
+        "quick-screens" => {
+            st.screens = vec![os::power::Screen { monitor: 1, level: 0.72 }, os::power::Screen { monitor: 2, level: 0.45 }];
+            st.cfg.quick.percent = true;
+            st.brightness_open = true;
+            What::Quick(Quick::Main)
+        }
         "tray-quick" | "tray-pins" | "tray-bar" | "tray-arrow" => {
             for (id, label) in [
                 ("Microsoft.Windows.Explorer", "Explorer"),

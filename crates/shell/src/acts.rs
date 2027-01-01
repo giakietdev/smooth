@@ -620,6 +620,16 @@ impl App {
             }
             Act::Mixer => {
                 self.st.mixer ^= true;
+                if self.st.mixer {
+                    self.st.brightness_open = false;
+                }
+                self.dirty |= topic::SOUND;
+            }
+            Act::BrightnessList => {
+                self.st.brightness_open ^= true;
+                if self.st.brightness_open {
+                    self.st.mixer = false;
+                }
                 self.dirty |= topic::SOUND;
             }
             Act::Mute => {

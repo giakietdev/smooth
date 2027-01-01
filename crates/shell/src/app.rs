@@ -1431,7 +1431,7 @@ impl App {
                 let was = self.st.bright.replace(v);
                 smooth_platform::indicator::told(v, was.is_some_and(|b| b != v));
                 // The slider in the panel follows.
-                if matches!(self.panel(), Some(What::Quick(_))) && !matches!(&self.grab, crate::input::Grab::Slide(Slide::Brightness(_), ..)) {
+                if matches!(self.panel(), Some(What::Quick(_))) && !matches!(&self.grab, crate::input::Grab::Slide(Slide::Brightness(_) | Slide::BrightnessOne(_), ..)) {
                     let _ = self.to.light.send(power::Cmd::Refresh);
                 }
                 if was.is_none() {
@@ -1821,7 +1821,7 @@ impl App {
                 }
             }
             Msg::Screens(v) => {
-                if !matches!(&self.grab, crate::input::Grab::Slide(Slide::Brightness(_), ..)) {
+                if !matches!(&self.grab, crate::input::Grab::Slide(Slide::Brightness(_) | Slide::BrightnessOne(_), ..)) {
                     st.screens = v;
                     self.dirty |= topic::SOUND;
                 }
@@ -3002,7 +3002,7 @@ impl App {
     /// Have ready what a panel is going to show.
     fn prepare(&mut self, w: &What) {
         self.watch(Some(w));
-        self.st.mixer = false;
+        (self.st.mixer, self.st.brightness_open) = (false, false);
         if self.st.reads.is_none() && matches!(w, What::Clips | What::Shot | What::Home) {
             jobs::reads(&self.link);
         }

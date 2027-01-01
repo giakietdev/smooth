@@ -94,6 +94,29 @@ fn brightness(st: &State, ctx: Ctx) -> Option<&smooth_platform::power::Screen> {
     let all = || st.screens.first().filter(|_| st.cfg.quick.all_screens);
     st.screens.iter().find(|s| s.monitor == ctx.monitor).or_else(all)
 }
+fn brightness_subpanel(st: &State) -> bool {
+    st.brightness_open && st.screens.len() > 1
+}
+fn screen_height(st: &State) -> f32 {
+    st.screens.len().max(1) as f32 * 56.0
+}
+fn screen_name(st: &State, monitor: isize, index: usize) -> String {
+    st.displays.iter().find(|d| d.monitor == monitor).map(|d| d.name.clone()).unwrap_or_else(|| tr("Screen {}").replace("{}", &(index + 1).to_string()))
+}
+fn ordered_screens(st: &State) -> Vec<(String, smooth_platform::power::Screen)> {
+    let mut out = Vec::with_capacity(st.screens.len());
+    for d in &st.displays {
+        if let Some(s) = st.screens.iter().find(|s| s.monitor == d.monitor) {
+            out.push((d.name.clone(), s.clone()));
+        }
+    }
+    for (i, s) in st.screens.iter().enumerate() {
+        if !out.iter().any(|(_, x)| x.monitor == s.monitor) {
+            out.push((screen_name(st, s.monitor, i), s.clone()));
+        }
+    }
+    out
+}
 
 #[test]
 fn brightness_never_controls_a_different_screen() {
@@ -199,8 +222,8 @@ fn tiles_height(n: usize, (cols, h): (usize, f32)) -> f32 {
 }
 fn small_height(st: &State) -> f32 {
     let h = tiles_height(tiles(st, false).len(), SMALL);
-    // The mixer takes their place, and has to fit into it.
-    if st.mixer {
+    // The mixer or per-screen brightness list takes their place, and has to fit into it.
+    if st.mixer || brightness_subpanel(st) {
         h.max(tiles_height(8, SMALL))
     } else {
         h
@@ -479,9 +502,18 @@ fn main(ui: &mut Ui, mut a: Rect) {
         area.cut_top(8.0);
     }
     if let Some(s) = brightness(st, ui.ctx) {
-        let r = a.cut_top(38.0);
-        ui.slider(r, s.level, Some(g::SUN), tr("Brightness"), Slide::Brightness(s.monitor));
-        level(ui, r, s.level, &percent(s.level));
+        let mut light = a.cut_top(38.0);
+        if st.screens.len() > 1 {
+            let button = light.cut_right(38.0);
+            light.cut_right(6.0);
+            let open = brightness_subpanel(st);
+            let label = tr("All screens");
+            let toggle = ui.icon_button(button, if open { g::UP } else { g::DOWN }, label, Act::BrightnessList);
+            toggle.role = Role::Toggle(open);
+            toggle.tip = Some(label.into());
+        }
+        ui.slider(light, s.level, Some(g::SUN), tr("Brightness"), Slide::Brightness(s.monitor));
+        level(ui, light, s.level, &percent(s.level));
         a.cut_top(10.0);
     }
     let mut volume = a.cut_top(38.0);
@@ -504,6 +536,10 @@ fn main(ui: &mut Ui, mut a: Rect) {
         ui.text(label, area.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
         area.cut_bottom(12.0);
         ui.out.body = Some((area, session_height(st)));
+    } else if brightness_subpanel(st) {
+        ui.text(&pair(tr("Brightness"), tr("All screens")), area.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
+        area.cut_bottom(12.0);
+        ui.out.body = Some((area, screen_height(st)));
     } else if area.h < all - 1.0 {
         // A low screen has no room for all of them at once.
         area.cut_bottom(8.0);
@@ -835,6 +871,7 @@ pub fn body(ui: &mut Ui, q: Quick) {
             }
         }
         Quick::Main if st.mixer => sessions(ui, a),
+        Quick::Main if brightness_subpanel(st) => screens(ui, a),
         Quick::Main => small_tiles(ui, a),
     }
 }
@@ -884,6 +921,30 @@ fn line(ui: &mut Ui, r: Rect, (t, glyph): (Tile, char), name: &str, (sub, col): 
         let s = ui.spot(r, name, 12.0, act);
         s.detail = sub.into();
         s.alt = page(t);
+    }
+}
+
+fn screens(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    for (name, screen) in ordered_screens(st) {
+        let mut r = a.cut_top(56.0).inset(4.0, 2.0);
+        let i = r.cut_left(32.0).center(30.0, 30.0);
+        let here = screen.monitor == ui.ctx.monitor;
+        ui.p.icon(g::SCREEN, i, 18.0, if here { c.accent } else { c.dim });
+        r.cut_left(12.0);
+        let mut top = r.cut_top(24.0);
+        ui.right(&percent(screen.level), top.cut_right(64.0), 11.5, 400, c.dim);
+        ui.text(&name, top, 12.5, 600, c.text);
+        let line = r.cut_top(18.0);
+        let v = screen.level.clamp(0.0, 1.0);
+        let b = rect(line.x, line.cy() - 3.0, line.w, 6.0);
+        ui.p.fill(b, 3.0, c.track);
+        ui.p.fill(rect(b.x, b.y, (b.w * v).max(6.0), 6.0), 3.0, c.accent);
+        ui.p.circle(b.x + 6.0 + (b.w - 12.0) * v, b.cy(), 7.0, c.accent.mix(c.text, 0.35));
+        let s = ui.spot(line, &name, 0.0, Act::Slide(Slide::BrightnessOne(screen.monitor)));
+        s.role = Role::Slider;
+        s.glow = None;
+        s.value = v;
     }
 }
 
@@ -994,5 +1055,37 @@ mod tests {
         let (area, whole) = out.body.unwrap();
         let list = easel.draw(&st, ctx, (area.w, whole), |ui| body(ui, Quick::Main));
         assert!(area.h < whole && list.spots.last().unwrap().r.bottom() == whole);
+    }
+    #[test]
+    fn multi_monitor_brightness_subpanel_shows_only_with_multiple_screens() {
+        use crate::ui::tests::{screen, state, Easel};
+        let easel = Easel::new();
+        let mut st = state();
+        let ctx = Ctx { monitor: 1, ..screen(1080.0) };
+        st.displays = vec![Display { monitor: 1, key: "p1".into(), name: "Built-in".into() }, Display { monitor: 2, key: "p2".into(), name: "DELL U2723QE".into() }];
+        st.screens = vec![smooth_platform::power::Screen { monitor: 1, level: 0.7 }];
+        let single = easel.draw(&st, ctx, size(&st, ctx, Quick::Main), |ui| draw(ui, Quick::Main));
+        assert!(!single.spots.iter().any(|s| matches!(s.act, Act::BrightnessList)), "no toggle with a single screen");
+
+        st.screens.push(smooth_platform::power::Screen { monitor: 2, level: 0.4 });
+        let closed = size(&st, ctx, Quick::Main);
+        let multi = easel.draw(&st, ctx, closed, |ui| draw(ui, Quick::Main));
+        assert!(multi.spots.iter().any(|s| matches!(s.act, Act::BrightnessList)));
+        assert!(multi.spots.iter().any(|s| matches!(s.act, Act::Slide(Slide::Brightness(1)))));
+
+        st.brightness_open = true;
+        assert_eq!(size(&st, ctx, Quick::Main), closed, "subpanel keeps sliders and tray in place");
+        let open = easel.draw(&st, ctx, closed, |ui| draw(ui, Quick::Main));
+        let (area, whole) = open.body.unwrap();
+        let list = easel.draw(&st, ctx, (area.w, whole), |ui| body(ui, Quick::Main));
+        let sliders: Vec<_> = list
+            .spots
+            .iter()
+            .filter_map(|s| match s.act {
+                Act::Slide(Slide::BrightnessOne(m)) => Some((m, s.label.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sliders, vec![(1, "Built-in".into()), (2, "DELL U2723QE".into())]);
     }
 }

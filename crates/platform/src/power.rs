@@ -1,8 +1,9 @@
 //! Battery, power modes and plans, screen brightness.
 use crate::Post;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use windows::core::*;
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::*;
@@ -411,13 +412,94 @@ fn level(m: isize, own: Option<isize>, set: Option<f32>) -> Option<f32> {
     (own == Some(m)).then(|| panel(set)).flatten().or_else(|| hdr(m, set)).or_else(|| external(m, set))
 }
 
-pub fn brightness(post: Post<Vec<Screen>>) -> Sender<Cmd> {
+#[derive(Default)]
+struct SlotState {
+    pending_set: Option<(Option<isize>, f32)>,
+    pending_refresh: Option<(u64, Option<isize>)>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct RefreshState {
+    generation: u64,
+    order: Vec<isize>,
+    levels: HashMap<isize, Option<f32>>,
+}
+
+impl RefreshState {
+    fn snapshot(&self) -> Vec<Screen> {
+        self.order.iter().filter_map(|m| self.levels.get(m).copied().flatten().map(|level| Screen { monitor: *m, level })).collect()
+    }
+}
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn spawn_monitor_worker<L>(monitor: isize, slot: Arc<(Mutex<SlotState>, Condvar)>, shared: Arc<Mutex<RefreshState>>, post: Post<Vec<Screen>>, level_fn: L)
+where
+    L: Fn(isize, Option<isize>, Option<f32>) -> Option<f32> + Send + 'static,
+{
+    crate::util::thread("brightness-mon", move || loop {
+        let (set_req, refresh_req) = {
+            let mut st = lock_unpoisoned(&slot.0);
+            while st.pending_set.is_none() && st.pending_refresh.is_none() && !st.closed {
+                st = slot.1.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            if st.closed {
+                break;
+            }
+            (st.pending_set.take(), st.pending_refresh.take())
+        };
+
+        let applied = set_req.and_then(|(mine, v)| level_fn(monitor, mine, Some(v)).map(|_| v));
+        if let Some((gen, mine)) = refresh_req {
+            let queried = applied.or_else(|| level_fn(monitor, mine, None));
+            // Skip writing a stale query if the user already queued a newer slider value on this monitor.
+            let has_newer_set = lock_unpoisoned(&slot.0).pending_set.is_some();
+            if !has_newer_set {
+                let screens = {
+                    let mut st = lock_unpoisoned(&shared);
+                    if st.generation != gen {
+                        None
+                    } else {
+                        st.levels.insert(monitor, queried);
+                        Some(st.snapshot())
+                    }
+                };
+                if let Some(screens) = screens {
+                    post(screens);
+                }
+            }
+        }
+    });
+}
+
+fn brightness_with<M, O, L>(post: Post<Vec<Screen>>, monitors_fn: M, own_fn: O, level_fn: L) -> Sender<Cmd>
+where
+    M: Fn() -> Vec<crate::util::Monitor> + Send + 'static,
+    O: Fn(&[crate::util::Monitor]) -> Option<isize> + Send + 'static,
+    L: Fn(isize, Option<isize>, Option<f32>) -> Option<f32> + Send + Clone + 'static,
+{
     let (tx, rx) = channel::<Cmd>();
     crate::util::thread("brightness", move || {
-        let mut screens: Vec<Screen> = vec![];
-        let own = |all: &[crate::util::Monitor]| own_panel(all, built_in_names().as_deref());
+        let mut workers: HashMap<isize, Arc<(Mutex<SlotState>, Condvar)>> = HashMap::new();
+        let shared = Arc::new(Mutex::new(RefreshState::default()));
+        let mut cached_mine: Option<Option<isize>> = None;
+
+        let ensure_worker = |workers: &mut HashMap<isize, Arc<(Mutex<SlotState>, Condvar)>>, m: isize| {
+            workers
+                .entry(m)
+                .or_insert_with(|| {
+                    let slot = Arc::new((Mutex::new(SlotState::default()), Condvar::new()));
+                    spawn_monitor_worker(m, Arc::clone(&slot), Arc::clone(&shared), Arc::clone(&post), level_fn.clone());
+                    slot
+                })
+                .clone()
+        };
+
         while let Ok(first) = rx.recv() {
-            // A dragged slider sends many values; only the last one for each screen matters.
+            // Coalesce burst commands: keep latest value per monitor and at most one refresh.
             let (mut look, mut set) = (false, vec![]);
             for c in std::iter::once(first).chain(rx.try_iter()) {
                 match c {
@@ -428,23 +510,67 @@ pub fn brightness(post: Post<Vec<Screen>>) -> Sender<Cmd> {
                     }
                 }
             }
-            let mine = if set.is_empty() { None } else { own(&crate::util::monitors()) };
-            for (m, v) in set {
-                if level(m, mine, Some(v)).is_some() {
-                    if let Some(s) = screens.iter_mut().find(|s| s.monitor == m) {
-                        s.level = v;
+
+            if !set.is_empty() {
+                let mine = *cached_mine.get_or_insert_with(|| own_fn(&monitors_fn()));
+                for (m, v) in set {
+                    {
+                        let mut st = lock_unpoisoned(&shared);
+                        if st.order.contains(&m) {
+                            st.levels.insert(m, Some(v));
+                        }
+                    }
+                    let slot = ensure_worker(&mut workers, m);
+                    let mut st = lock_unpoisoned(&slot.0);
+                    st.pending_set = Some((mine, v));
+                    slot.1.notify_one();
+                }
+            }
+
+            if look {
+                let all = monitors_fn();
+                let mine = own_fn(&all);
+                cached_mine = Some(mine);
+                let ids: Vec<isize> = all.iter().map(|m| m.id).collect();
+                // Shut down workers for monitors that were unplugged so no idle threads leak.
+                workers.retain(|m, slot| {
+                    let keep = ids.contains(m);
+                    if !keep {
+                        lock_unpoisoned(&slot.0).closed = true;
+                        slot.1.notify_all();
+                    }
+                    keep
+                });
+                let gen = {
+                    let mut st = lock_unpoisoned(&shared);
+                    st.generation = st.generation.wrapping_add(1);
+                    st.order = ids.clone();
+                    st.levels.retain(|m, _| ids.contains(m));
+                    st.generation
+                };
+                if ids.is_empty() {
+                    post(vec![]);
+                } else {
+                    for m in ids {
+                        let slot = ensure_worker(&mut workers, m);
+                        let mut st = lock_unpoisoned(&slot.0);
+                        st.pending_refresh = Some((gen, mine));
+                        slot.1.notify_one();
                     }
                 }
             }
-            if look {
-                let all = crate::util::monitors();
-                let mine = own(&all);
-                screens = all.iter().filter_map(|m| level(m.id, mine, None).map(|level| Screen { monitor: m.id, level })).collect();
-                post(screens.clone());
-            }
+        }
+
+        for slot in workers.values() {
+            lock_unpoisoned(&slot.0).closed = true;
+            slot.1.notify_all();
         }
     });
     tx
+}
+
+pub fn brightness(post: Post<Vec<Screen>>) -> Sender<Cmd> {
+    brightness_with(post, crate::util::monitors, |all| own_panel(all, built_in_names().as_deref()), level)
 }
 
 #[cfg(test)]
@@ -488,5 +614,125 @@ mod tests {
     #[test]
     fn structures_have_the_size_windows_expects() {
         assert_eq!((size_of::<ColorInfo>(), size_of::<SetWhite>()), (36, 28));
+    }
+
+    #[test]
+    fn slow_external_monitor_does_not_block_fast_panel() {
+        use std::time::Duration;
+        let (ext_entered_tx, ext_entered_rx) = channel();
+        let (ext_release_tx, ext_release_rx) = channel();
+        let ext_release = Arc::new(Mutex::new(ext_release_rx));
+        let (fast_done_tx, fast_done_rx) = channel();
+
+        let tx = brightness_with(
+            Arc::new(|_| {}),
+            || vec![screen(1, "D1", true), screen(2, "D2", false)],
+            |_| Some(1),
+            move |m, _, set| {
+                let v = set?;
+                if m == 2 {
+                    let _ = ext_entered_tx.send(());
+                    let _ = lock_unpoisoned(&ext_release).recv_timeout(Duration::from_secs(2));
+                } else if m == 1 {
+                    let _ = fast_done_tx.send(v);
+                }
+                Some(v)
+            },
+        );
+
+        tx.send(Cmd::Set(2, 0.2)).unwrap();
+        ext_entered_rx.recv_timeout(Duration::from_secs(2)).expect("external worker entered");
+        tx.send(Cmd::Set(1, 0.9)).unwrap();
+        let fast = fast_done_rx.recv_timeout(Duration::from_millis(500)).expect("fast panel must not wait on slow external DDC/CI");
+        assert!((fast - 0.9).abs() < 1e-6);
+        let _ = ext_release_tx.send(());
+        drop(tx);
+    }
+
+    #[test]
+    fn rapid_sets_coalesce_to_latest_value_per_monitor() {
+        use std::time::Duration;
+        let (first_entered_tx, first_entered_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let release = Arc::new(Mutex::new(release_rx));
+        let (applied_tx, applied_rx) = channel();
+        let first_seen = Arc::new(AtomicBool::new(false));
+
+        let tx = brightness_with(
+            Arc::new(|_| {}),
+            || vec![screen(2, "D2", false)],
+            |_| None,
+            move |m, _, set| {
+                let v = set?;
+                assert_eq!(m, 2);
+                if !first_seen.swap(true, Ordering::SeqCst) {
+                    let _ = first_entered_tx.send(());
+                    let _ = lock_unpoisoned(&release).recv_timeout(Duration::from_secs(2));
+                }
+                let _ = applied_tx.send(v);
+                Some(v)
+            },
+        );
+
+        tx.send(Cmd::Set(2, 0.1)).unwrap();
+        first_entered_rx.recv_timeout(Duration::from_secs(2)).expect("first call entered");
+        for v in [0.2, 0.3, 0.4, 0.85] {
+            tx.send(Cmd::Set(2, v)).unwrap();
+        }
+        // Give coordinator a brief moment to fold all queued sends into SlotState before releasing.
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = release_tx.send(());
+
+        let first = applied_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let second = applied_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!((first - 0.1).abs() < 1e-6);
+        assert!((second - 0.85).abs() < 1e-6);
+        assert!(applied_rx.recv_timeout(Duration::from_millis(100)).is_err(), "intermediate values must be coalesced");
+        drop(tx);
+    }
+
+    #[test]
+    fn refresh_runs_per_monitor_without_stale_overwrite() {
+        use std::time::Duration;
+        let (ext_entered_tx, ext_entered_rx) = channel();
+        let (ext_release_tx, ext_release_rx) = channel();
+        let ext_release = Arc::new(Mutex::new(ext_release_rx));
+        let (post_tx, post_rx) = channel();
+        let (fast_set_tx, fast_set_rx) = channel();
+
+        let tx = brightness_with(
+            Arc::new(move |v| {
+                let _ = post_tx.send(v);
+            }),
+            || vec![screen(1, "D1", true), screen(2, "D2", false)],
+            |_| Some(1),
+            move |m, _, set| match (m, set) {
+                (1, None) => Some(0.5),
+                (1, Some(v)) => {
+                    let _ = fast_set_tx.send(v);
+                    Some(v)
+                }
+                (2, None) => {
+                    let _ = ext_entered_tx.send(());
+                    let _ = lock_unpoisoned(&ext_release).recv_timeout(Duration::from_secs(2));
+                    Some(0.4)
+                }
+                (_, Some(v)) => Some(v),
+                _ => None,
+            },
+        );
+
+        tx.send(Cmd::Refresh).unwrap();
+        ext_entered_rx.recv_timeout(Duration::from_secs(2)).expect("external refresh started");
+        let first_post = post_rx.recv_timeout(Duration::from_millis(500)).expect("fast monitor must report before slow external finishes");
+        assert_eq!(first_post, vec![Screen { monitor: 1, level: 0.5 }]);
+
+        tx.send(Cmd::Set(1, 0.9)).unwrap();
+        assert!((fast_set_rx.recv_timeout(Duration::from_millis(500)).unwrap() - 0.9).abs() < 1e-6);
+
+        let _ = ext_release_tx.send(());
+        let final_post = post_rx.recv_timeout(Duration::from_secs(2)).expect("external monitor reported");
+        assert_eq!(final_post, vec![Screen { monitor: 1, level: 0.9 }, Screen { monitor: 2, level: 0.4 }]);
+        drop(tx);
     }
 }
