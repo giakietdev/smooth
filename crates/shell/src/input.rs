@@ -70,6 +70,14 @@ pub enum Grab {
     Beside,
     /// The settings, taken where there is nothing to click: where the pointer was, and how far from the middle they were.
     Sheet((f32, f32), (f32, f32)),
+    /// Pressed on a control inside a Desktop Glass Folder.
+    DeskPress {
+        win: isize,
+        box_id: u32,
+        place: Place,
+        label: String,
+        button: Button,
+    },
 }
 
 /// Where something from another program can go when it rests on something of the bar.
@@ -130,6 +138,25 @@ impl App {
     fn index(&self, win: isize) -> Option<usize> {
         self.screens.iter().position(|s| s.input == win)
     }
+    fn desk_index(&self, win: isize) -> Option<usize> {
+        self.desks.iter().position(|d| d.input == win)
+    }
+    fn desk_point(&mut self, dn: usize, at: Option<(f32, f32)>) {
+        let win = self.desks[dn].input;
+        let hit = at.and_then(|(x, y)| self.desks[dn].hit(x, y)).map(|(id, p)| (win, id, p));
+        if hit == self.desk_hover {
+            return;
+        }
+        let was = std::mem::replace(&mut self.desk_hover, hit);
+        if let Some((w, id, _)) = was.filter(|w| hit.is_none_or(|h| (h.0, h.1) != (w.0, w.1))) {
+            if let Some(k) = self.desk_index(w) {
+                let _ = self.desks[k].with(&self.st, self.motion, id, |cx, s| s.page.hover(cx, None));
+            }
+        }
+        if let Some((_, id, place)) = hit {
+            let _ = self.desks[dn].with(&self.st, self.motion, id, |cx, s| s.page.hover(cx, place));
+        }
+    }
 
     pub fn input(&mut self, e: Ev) {
         match e {
@@ -144,6 +171,8 @@ impl App {
                 if matches!(self.grab, Grab::None) && !self.run.hands_off && !self.dropping {
                     if let Some(n) = self.index(h) {
                         self.point(n, None);
+                    } else if let Some(dn) = self.desk_index(h) {
+                        self.desk_point(dn, None);
                     }
                 }
             }
@@ -182,6 +211,14 @@ impl App {
         self.after(Tick::Reveal, 30);
     }
     fn moved(&mut self, h: isize, sx: i32, sy: i32) {
+        if let Some(dn) = self.desk_index(h) {
+            self.last = (sx, sy);
+            if matches!(self.grab, Grab::None) {
+                let (x, y) = self.desks[dn].desktop_point(sx, sy);
+                self.desk_point(dn, Some((x, y)));
+            }
+            return;
+        }
         let Some(n) = self.index(h) else { return };
         let pos = (sx, sy);
         self.last = pos;
@@ -290,7 +327,7 @@ impl App {
                 }
             }
             Grab::Island(i, grip) => self.drag_island(n, *i, at - grip),
-            Grab::Window | Grab::Beside => {}
+            Grab::Window | Grab::Beside | Grab::DeskPress { .. } => {}
             Grab::Tray => self.drag_tray(),
             Grab::Sheet(from, was) => {
                 let by = (was.0 + x - from.0, was.1 + y - from.1);
@@ -634,6 +671,23 @@ impl App {
     }
 
     fn press(&mut self, h: isize, button: Button, sx: i32, sy: i32) {
+        if let Some(dn) = self.desk_index(h) {
+            if self.shown.menu.is_some() {
+                self.leave_menu();
+            }
+            let (x, y) = self.desks[dn].desktop_point(sx, sy);
+            self.desk_point(dn, Some((x, y)));
+            if button == Button::Left {
+                if let Some((box_id, Some(place))) = self.desks[dn].hit(x, y) {
+                    if let Some((spot, _)) = self.desks[dn].spot(box_id, place).map(|(s, r)| (s.clone(), r)) {
+                        let _ = self.desks[dn].with(&self.st, self.motion, box_id, |cx, s| s.page.press(cx, place, Some((x - s.rect.x, y - s.rect.y))));
+                        win::capture(Some(h));
+                        self.grab = Grab::DeskPress { win: h, box_id, place, label: spot.label, button };
+                    }
+                }
+            }
+            return;
+        }
         let Some(n) = self.index(h) else { return };
         self.dropping = false;
         if matches!(self.grab, Grab::Window | Grab::Tray | Grab::Start { .. }) {
@@ -788,6 +842,26 @@ impl App {
     }
 
     fn release(&mut self, h: isize, button: Button, sx: i32, sy: i32) {
+        if let Some(dn) = self.desk_index(h) {
+            let (x, y) = self.desks[dn].desktop_point(sx, sy);
+            let monitor = self.desks[dn].m.id;
+            let grab = std::mem::replace(&mut self.grab, Grab::None);
+            win::capture(None);
+            if let Grab::DeskPress { win, box_id, place, label, button: b } = grab {
+                let _ = self.desks[dn].with(&self.st, self.motion, box_id, |cx, s| s.page.press(cx, place, None));
+                if win == h && b == button && self.desks[dn].hit(x, y) == Some((box_id, Some(place))) {
+                    if let Some((spot, from)) = self.desks[dn].spot(box_id, place).map(|(s, r)| (s.clone(), r)) {
+                        if spot.label == label {
+                            self.act(spot.act, At { monitor, slot: Slot::Pop, from, x, y });
+                        }
+                    }
+                }
+            }
+            if let Some(dn) = self.desks.iter().position(|d| d.m.id == monitor) {
+                self.desk_point(dn, Some((x, y)));
+            }
+            return;
+        }
         let Some(n) = self.index(h) else { return };
         // A fast drag can arrive as a press and a release without an intervening move.
         if matches!(self.grab, Grab::Window | Grab::Tray | Grab::Start { .. } | Grab::Press { pin: Some(_), button: Button::Left, .. }) {
@@ -906,6 +980,11 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             Grab::Tray => self.drop_tray(true),
+            Grab::DeskPress { win, box_id, place, .. } => {
+                if let Some(dn) = self.desk_index(win) {
+                    let _ = self.desks[dn].with(&self.st, self.motion, box_id, |cx, s| s.page.press(cx, place, None));
+                }
+            }
             Grab::Text(..) | Grab::Sheet(..) | Grab::Scroll(..) | Grab::Rim(..) | Grab::Beside => {}
         }
     }
@@ -1114,6 +1193,18 @@ impl App {
         }
     }
     fn wheel(&mut self, h: isize, turn: win::Wheel, sx: i32, sy: i32) {
+        if let Some(dn) = self.desk_index(h) {
+            let (x, y) = self.desks[dn].desktop_point(sx, sy);
+            if let Some((box_id, _)) = self.desks[dn].hit(x, y) {
+                let _ = self.desks[dn].with(&self.st, self.motion, box_id, |cx, s| {
+                    let (what, at) = (s.what.clone(), s.local(x, y));
+                    s.page.scroll(cx, &what, at, turn)
+                });
+                self.desk_hover = None;
+                self.desk_point(dn, Some((x, y)));
+            }
+            return;
+        }
         let Some(n) = self.index(h) else { return };
         let (x, y) = self.screens[n].desktop_point(sx, sy);
         let Some((slot, place)) = self.screens[n].hit(&self.st, x, y) else { return };
@@ -1892,6 +1983,7 @@ impl App {
                     self.cancel_switch();
                 }
             }
+            Key::DeskBoxes => self.act(Act::DesktopToggleHidden, self.keyboard()),
         }
     }
     /// What Windows does with Win and a letter. Only asked for when Windows did not get to see the keys.

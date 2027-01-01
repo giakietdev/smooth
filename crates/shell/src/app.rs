@@ -310,6 +310,7 @@ pub struct App {
     host: isize,
     pub to: Services,
     pub screens: Vec<Overlay>,
+    pub desks: Vec<crate::desktop::DeskLayer>,
     pub shown: Shown,
     pub dirty: u32,
     /// How many times something of the network was switched on or off.
@@ -336,6 +337,7 @@ pub struct App {
     blinks: Blinks<(isize, u32)>,
     // The pointer and the keyboard.
     pub hover: Option<(isize, Slot, Option<Place>)>,
+    pub desk_hover: Option<(isize, u32, Option<Place>)>,
     /// Another program's file or text hangs on it, over our windows.
     pub dropping: bool,
     /// The list whose edge it is at.
@@ -553,6 +555,7 @@ impl App {
             host,
             to,
             screens: vec![],
+            desks: vec![],
             shown: Shown::default(),
             dirty: topic::ALL,
             switched: 0,
@@ -571,6 +574,7 @@ impl App {
             unanswered: None,
             blinks: Default::default(),
             hover: None,
+            desk_hover: None,
             edge: None,
             dropping: false,
             peeked: None,
@@ -783,6 +787,11 @@ impl App {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
         }
+        for d in &mut self.desks {
+            if let Some(t) = d.tick(now) {
+                next = Some(next.map_or(t, |n| n.min(t)));
+            }
+        }
         // Scrolling paints on its own, without a refresh.
         self.fetch();
         self.timers.iter().map(|t| t.1).chain(next).chain(smooth_compose::rest(now)).min()
@@ -800,8 +809,15 @@ impl App {
     fn refresh(&mut self, dirty: u32) {
         let mut failed = false;
         let mut whole = dirty == topic::ALL;
+        let mut desk_shown = false;
         for s in &mut self.screens {
             failed |= s.refresh(&self.st, self.motion, &self.shown, dirty).is_err();
+        }
+        for d in &mut self.desks {
+            match d.refresh(&self.st, self.motion, if whole { topic::ALL } else { dirty }) {
+                Ok(became) => desk_shown |= became,
+                Err(_) => failed = true,
+            }
         }
         // The graphics device can be taken away at any time: a driver update, a crash, sleep.
         if failed && self.gfx.recover() {
@@ -813,6 +829,15 @@ impl App {
             for s in &mut self.screens {
                 failed |= s.refresh(&self.st, self.motion, &self.shown, topic::ALL).is_err();
             }
+            for d in &mut self.desks {
+                match d.refresh(&self.st, self.motion, topic::ALL) {
+                    Ok(became) => desk_shown |= became,
+                    Err(_) => failed = true,
+                }
+            }
+        }
+        if desk_shown {
+            self.sync_desktop_zorder();
         }
         if !failed {
             // Others may have been painted while the one that failed was not asked.
@@ -1081,6 +1106,7 @@ impl App {
             Tick::Windows | Tick::Newcomer => {
                 self.windows();
                 self.look_around();
+                self.sync_desktop_zorder();
             }
             Tick::Activation => {
                 if let Some(request) = self.activation.take() {
@@ -1371,7 +1397,10 @@ impl App {
             }
             // Each of our windows hears about it, but that is quickly done.
             Ev::Environment => util::thread("environment", util::renew_environment),
-            Ev::Display => self.after(Tick::Display, 400),
+            Ev::Display => {
+                self.sync_desktop_zorder();
+                self.after(Tick::Display, 400);
+            }
             Ev::TimeChange => {
                 self.after(Tick::Minute, 0);
                 if self.waiting(Tick::Clock) {
@@ -1383,6 +1412,7 @@ impl App {
             }
             Ev::Plugged => self.after(Tick::Drives, 500),
             Ev::Resumed => {
+                self.sync_desktop_zorder();
                 self.after(Tick::Display, 800);
                 self.after(Tick::Minute, 0);
                 for t in [Tick::Weather, Tick::Calendars, Tick::Github] {
@@ -1399,6 +1429,7 @@ impl App {
                 self.look_at_keyboard();
                 self.dirty |= topic::CLOCK;
                 if on {
+                    self.sync_desktop_zorder();
                     self.after(Tick::Display, 1500);
                     self.after(Tick::Look, 0);
                     self.schedule_icon_retry();
@@ -1455,6 +1486,7 @@ impl App {
                     self.reserve();
                     self.after(Tick::Windows, 40);
                 }
+                self.sync_desktop_zorder();
                 self.after(Tick::Cover, 1500);
             }
             Ev::Strip => {
@@ -1525,6 +1557,7 @@ impl App {
                     s.raise();
                 }
             }
+            self.sync_desktop_zorder();
         }
         // Some programs count in their title, many times a second. A window that is not known yet cannot wait: it may have
         // had no title until now.
@@ -1857,7 +1890,10 @@ impl App {
                 self.dirty |= topic::APPS;
             }
             Msg::NotSaved(p) => self.not_saved(&p),
-            Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
+            Msg::Windows(wins::Change::List) => {
+                self.sync_desktop_zorder();
+                self.after(Tick::Windows, 40);
+            }
             Msg::Windows(wins::Change::Foreground) => {
                 self.tray_foreground(false);
                 self.replace_start();
@@ -1865,7 +1901,8 @@ impl App {
                 self.look_at_keyboard();
                 let front = wins::root_owner(wins::foreground());
                 let known = self.st.owner.contains_key(&front);
-                let ours = front == 0 || self.screens.iter().any(|s| s.input == front);
+                let ours = front == 0 || self.screens.iter().any(|s| s.input == front) || self.desks.iter().any(|d| d.input == front);
+                self.sync_desktop_zorder();
                 if smooth_core::tasks::refresh_on_foreground(self.game, known, ours, !known && !ours && wins::stays(front)) {
                     self.after(Tick::Windows, 40);
                 }
@@ -2233,13 +2270,21 @@ impl App {
             let wall = self.walls.get(&s.m.id).filter(|_| use_wall);
             let _ = s.restyle(&self.st, self.motion, solid, wall);
         }
+        for d in &mut self.desks {
+            let wall = self.walls.get(&d.m.id).filter(|_| use_wall);
+            let _ = d.restyle(&self.st, self.motion, solid, wall);
+        }
         self.dirty = topic::ALL;
     }
     pub fn wallpaper(&self) {
         let glass = self.wallpaper_glass();
         // The accent colour needs the main screen only.
-        let n = if glass || self.st.cfg.bar.zone(Island::Wallpaper).is_some() { self.screens.len() } else { 1 };
-        let v = self.screens.iter().take(n).map(|s| (s.m.id, s.m.x, s.m.y, s.m.w, s.m.h)).collect();
+        let v: Vec<_> = if glass && !self.desks.is_empty() {
+            self.desks.iter().map(|d| (d.m.id, d.m.x, d.m.y, d.m.w, d.m.h)).collect()
+        } else {
+            let n = if glass || self.st.cfg.bar.zone(Island::Wallpaper).is_some() { self.screens.len() } else { 1 };
+            self.screens.iter().take(n).map(|s| (s.m.id, s.m.x, s.m.y, s.m.w, s.m.h)).collect()
+        };
         jobs::wallpaper(&self.link, v, glass);
     }
 
@@ -2261,11 +2306,18 @@ impl App {
     }
     fn build(&mut self) -> Result<()> {
         self.screens.clear();
+        self.desks.clear();
         // A game that changes the resolution brings us here while it has the screen.
         let full = wins::fullscreen(wins::foreground());
         for m in self.monitors() {
             let game = self.game && taken(full.as_slice(), m.id);
             self.screens.push(Overlay::new(&self.gfx, &self.st, &m, full == Some(m.id), game)?);
+        }
+        for m in util::monitors() {
+            let key = self.st.display_key(m.id).unwrap_or(&m.name).to_owned();
+            if let Ok(layer) = crate::desktop::DeskLayer::new(&self.gfx, &self.st, &m, key) {
+                self.desks.push(layer);
+            }
         }
         for s in &self.screens {
             crate::drop::accept(s.input);
@@ -2282,16 +2334,29 @@ impl App {
             self.cancel(Tick::Icons);
         }
         self.restyle();
+        self.sync_desktop_zorder();
         // Both take a while to answer, and the panel that shows them should open complete.
         let _ = self.to.light.send(power::Cmd::Refresh);
         let _ = self.to.power.send(power::Pick::Refresh);
         Ok(())
     }
+    /// Keep all visible desktop-layer windows directly above `desktop_host()` and below normal apps.
+    pub fn sync_desktop_zorder(&self) {
+        if !self.desks.iter().any(|d| d.is_shown()) {
+            return;
+        }
+        let skip: Vec<isize> = self.desks.iter().flat_map(|d| [d.show, d.input]).collect();
+        let anchor = wins::desktop_zorder_anchor(&skip);
+        for d in &self.desks {
+            d.sync_zorder(anchor);
+        }
+    }
     /// Screens came, went or changed size.
     fn rebuild(&mut self) {
         let same = {
             let now = self.monitors();
-            now.len() == self.screens.len() && now.iter().zip(&self.screens).all(|(a, b)| *a == b.m)
+            let all = util::monitors();
+            now.len() == self.screens.len() && now.iter().zip(&self.screens).all(|(a, b)| *a == b.m) && all.len() == self.desks.len() && all.iter().zip(&self.desks).all(|(a, b)| *a == b.m)
         };
         if same {
             if self.gfx.recover() {
@@ -2309,6 +2374,10 @@ impl App {
                 s.check_strip(&self.st);
                 s.settle();
             }
+            for d in &self.desks {
+                d.settle();
+            }
+            self.sync_desktop_zorder();
             return;
         }
         self.start_over();
@@ -2317,7 +2386,7 @@ impl App {
     }
     pub fn start_over(&mut self) {
         self.end_peek();
-        (self.shown, self.hover, self.edge, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None, None);
+        (self.shown, self.hover, self.desk_hover, self.edge, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None, None, None);
         self.st.keys = None;
         self.grab = crate::input::Grab::None;
         self.st.pin_drag = None;
@@ -2465,7 +2534,9 @@ impl App {
         keys::NOTES.store(on && self.st.cfg.home.notifications, Relaxed);
         let locks = self.st.cfg.pill.changes;
         keys::LOCKS.store(on && locks, Relaxed);
-        if win_only || alt_tab || on && (g.win_key || g.media_keys || clips || locks) {
+        let desk_boxes = on && self.st.cfg.desktop.enabled && self.st.cfg.desktop.toggle_key;
+        keys::DESK_BOXES.store(desk_boxes, Relaxed);
+        if win_only || alt_tab || desk_boxes || on && (g.win_key || g.media_keys || clips || locks) {
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();
@@ -3775,7 +3846,7 @@ impl App {
         if g(&was) != g(&now) {
             self.take_over();
             self.look_around();
-        } else if other_keys(&was, &now) {
+        } else if other_keys(&was, &now) || (was.desktop.enabled, was.desktop.toggle_key) != (now.desktop.enabled, now.desktop.toggle_key) {
             self.take_keys();
         }
         if other_room(&was, &now) {
@@ -3970,6 +4041,7 @@ impl App {
         tray::stop();
         smooth_platform::indicator::stop();
         self.tray_hover.end();
+        self.desks.clear();
         self.screens.clear();
         if !self.run.trial {
             taskbar::give_back(Duration::from_secs(2));

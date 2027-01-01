@@ -83,6 +83,10 @@ fn brings_nothing(a: &Act) -> bool {
             | Act::Only(_)
             | Act::RestartExplorer
             | Act::Keyboard(_)
+            | Act::DesktopCreate
+            | Act::DesktopToggleHidden
+            | Act::DesktopToggleCollapse(_)
+            | Act::DesktopDelete(_)
     )
 }
 
@@ -109,6 +113,8 @@ impl App {
         if !taskbar::toggle_desktop() {
             self.say(tr("Show desktop"), tr("That did not work"));
         }
+        self.sync_desktop_zorder();
+        self.after(Tick::Windows, 120);
     }
     /// Does something with the virtual desktops, or says that Windows did not take it.
     fn at_desks(&mut self, done: impl FnOnce() -> bool) {
@@ -802,6 +808,50 @@ impl App {
                     util::run(&util::explorer(), "", false);
                 }
             }),
+            Act::DesktopCreate => {
+                let monitor = if at.monitor != 0 { at.monitor } else { self.here() };
+                let mon_key = self.st.display_key(monitor).or_else(|| self.st.displays.first().map(|d| d.key.as_str())).unwrap_or("").to_owned();
+                let work = self.desks.iter().find(|d| d.m.id == monitor || d.key == mon_key).map_or_else(|| rect(0.0, 0.0, 1280.0, 720.0), |d| d.work_rect(&self.st));
+                let id = self.st.cfg.desktop.next_id();
+                let r = smooth_core::desktop::cascade_rect(&self.st.cfg.desktop.boxes, &mon_key, work);
+                let title = format!("{} {}", crate::views::desktop::desk_text("Box", "Khung"), self.st.cfg.desktop.boxes.len() + 1);
+                self.set(|c| {
+                    c.desktop.enabled = true;
+                    c.desktop.hidden = false;
+                    c.desktop.boxes.push(smooth_core::desktop::DesktopBox { id, title, monitor: mon_key, x: r.x, y: r.y, w: r.w, h: r.h, collapsed: false, items: vec![] });
+                });
+            }
+            Act::DesktopToggleHidden => {
+                self.set(|c| {
+                    c.desktop.hidden ^= true;
+                    if !c.desktop.hidden {
+                        c.desktop.enabled = true;
+                    }
+                });
+            }
+            Act::DesktopToggleCollapse(id) => {
+                self.set(|c| {
+                    if let Some(b) = c.desktop.boxes.iter_mut().find(|b| b.id == id) {
+                        b.collapsed ^= true;
+                    }
+                });
+            }
+            Act::DesktopDelete(id) => {
+                self.set(|c| {
+                    c.desktop.boxes.retain(|b| b.id != id);
+                });
+            }
+            Act::DesktopOpenItem(box_id, idx) => {
+                let item = self.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id).and_then(|b| b.items.get(idx)).cloned();
+                match item {
+                    Some(smooth_core::desktop::DesktopItem::App { id }) => self.launch(id, false),
+                    Some(smooth_core::desktop::DesktopItem::Path { path, .. }) => {
+                        let tools = self.st.cfg.tools.clone();
+                        util::thread("open", move || launch(&tools, &path));
+                    }
+                    None => {}
+                }
+            }
         }
         if done {
             self.leave_menu();

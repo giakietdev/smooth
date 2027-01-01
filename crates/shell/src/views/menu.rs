@@ -184,6 +184,18 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
                 i(g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General))),
                 i(g::ISLANDS, tr("What is on the bar"), Act::Open(What::Settings(Page::Islands))),
                 None,
+                i(g::ADD, super::desktop::desk_text("New desktop box", "Tạo khung trên màn hình nền"), Act::DesktopCreate),
+            ]);
+            if !st.cfg.desktop.boxes.is_empty() {
+                let (gl, label) = if st.cfg.desktop.hidden {
+                    (g::SEE, super::desktop::desk_text("Show desktop boxes", "Hiện khung trên màn hình nền"))
+                } else {
+                    (g::HIDE, super::desktop::desk_text("Hide desktop boxes", "Ẩn khung trên màn hình nền"))
+                };
+                v.push(i(gl, label, Act::DesktopToggleHidden));
+            }
+            v.extend([
+                None,
                 i(g::SPEED, tr("Task Manager"), Act::Url(smooth_platform::util::system("taskmgr.exe"))),
                 i(g::RESTART, tr("Restart Explorer"), Act::RestartExplorer),
                 None,

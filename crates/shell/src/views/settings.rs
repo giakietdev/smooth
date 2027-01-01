@@ -1471,6 +1471,14 @@ mod tests {
             "feeds.calendars",
             "ai.sources",
             "ai.accounts",
+            // Milestone A temporary stays entries; Milestone B will move the 5 settings keys to Page::Desktop
+            // and keep only `desktop.boxes` in `stays`.
+            "desktop.enabled",
+            "desktop.hidden",
+            "desktop.locked",
+            "desktop.toggle_key",
+            "desktop.snap",
+            "desktop.boxes",
         ];
         let on_pages = reset(Page::About).1;
         let mut all: Vec<&str> = on_pages.iter().chain(&stays).copied().collect();

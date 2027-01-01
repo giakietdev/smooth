@@ -148,6 +148,7 @@ thread_local! {
     static HIGH: Cell<u16> = const { Cell::new(0) };
     static CALLED: Cell<bool> = const { Cell::new(false) };
     static WATCHED: Cell<isize> = const { Cell::new(0) };
+    static ALLOW_DESK_ZORDER: Cell<bool> = const { Cell::new(false) };
     static IDS: Cell<[u32; 3]> = const { Cell::new([0; 3]) };
     /// Tells us about the keyboard on the screen while we want it there.
     static PANE: RefCell<Option<(IFrameworkInputPane, u32)>> = const { RefCell::new(None) };
@@ -222,7 +223,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         let [shell, explorer, call] = IDS.get();
         match m {
             WM_MOUSEMOVE => {
-                let_click_take_front(h);
+                if !is_desktop(h) {
+                    let_click_take_front(h);
+                }
                 if WATCHED.replace(me) != me {
                     let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
                     let _ = TrackMouseEvent(&mut t);
@@ -269,7 +272,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 }
                 return LRESULT(1);
             }
-            WM_MOUSEACTIVATE => return LRESULT(if takes_front(h) { MA_ACTIVATE } else { MA_NOACTIVATE } as isize),
+            WM_MOUSEACTIVATE => return LRESULT(if !is_desktop(h) && takes_front(h) { MA_ACTIVATE } else { MA_NOACTIVATE } as isize),
+            WM_WINDOWPOSCHANGING => {
+                if is_desktop(h) && !ALLOW_DESK_ZORDER.get() && l.0 != 0 {
+                    let wp = &mut *(l.0 as *mut WINDOWPOS);
+                    wp.flags |= SWP_NOZORDER;
+                }
+                return DefWindowProcW(h, m, w, l);
+            }
             // Answered here, a finger does not come back as a mouse that stays where it was lifted.
             WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP if finger(w) => {
                 let flags = (w.0 >> 16) as u32;
@@ -402,7 +412,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
 }
 
 pub const CLASS: PCWSTR = w!("SmoothShell");
+pub const DESK_CLASS: PCWSTR = w!("SmoothDesktop");
 const HOST: PCWSTR = w!("SmoothShellHost");
+const DESK_PROP: PCWSTR = w!("SmoothDesk");
+
+fn is_desktop(h: HWND) -> bool {
+    unsafe { !GetPropW(h, DESK_PROP).is_invalid() }
+}
 /// GUID_ENERGY_SAVER_STATUS of winnt.h: off, on, or on and strict.
 const ENERGY_SAVER: GUID = GUID::from_u128(0x550e8400_e29b_41d4_a716_446655440000);
 
@@ -431,7 +447,7 @@ pub fn register() -> Result<()> {
     unsafe {
         let hi = GetModuleHandleW(None)?;
         IDS.set([RegisterWindowMessageW(w!("SHELLHOOK")), RegisterWindowMessageW(w!("TaskbarCreated")), call_message()]);
-        for name in [CLASS, HOST] {
+        for name in [CLASS, HOST, DESK_CLASS] {
             let wc = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(proc), hInstance: hi.into(), lpszClassName: name, hCursor: LoadCursorW(None, IDC_ARROW)?, ..Default::default() };
             if RegisterClassW(&wc) == 0 {
                 return Err(Error::from_thread());
@@ -586,6 +602,45 @@ pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
         }
         Ok((id(show), id(input)))
     }
+}
+/// Non-topmost, permanently non-activating desktop-layer window pair (`show` + `input`).
+/// Never carries `WS_EX_TOPMOST` and never drops `WS_EX_NOACTIVATE`.
+pub fn desktop_pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
+    unsafe {
+        let hi = GetModuleHandleW(None)?;
+        let common = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let show = CreateWindowExW(common | WS_EX_TRANSPARENT | WS_EX_LAYERED, DESK_CLASS, w!(""), WS_POPUP, x, y, w, h, None, None, Some(hi.into()), None)?;
+        if !smooth_platform::util::see_behind(id(show)) {
+            let _ = SetLayeredWindowAttributes(show, COLORREF(0), 255, LWA_ALPHA);
+        }
+        let input = CreateWindowExW(common, DESK_CLASS, &HSTRING::from(smooth_core::APP), WS_POPUP, x, y, 1, 1, None, None, Some(hi.into()), None).inspect_err(|_| destroy(id(show)))?;
+        set_window_rgn(input, CreateRectRgn(0, 0, 0, 0));
+        for h in [show, input] {
+            let _ = SetPropW(h, DESK_PROP, Some(HANDLE(1 as _)));
+            let _ = SetPropW(h, w!("NonRudeHWND"), Some(HANDLE(1 as _)));
+            let on = BOOL(1);
+            use windows::Win32::Graphics::Dwm::*;
+            let _ = DwmSetWindowAttribute(h, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4);
+            let _ = DwmSetWindowAttribute(h, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
+        }
+        Ok((id(show), id(input)))
+    }
+}
+/// Reposition desktop-layer `input` and `show` windows according to `anchor` while briefly permitting
+/// Z-order changes through the `WM_WINDOWPOSCHANGING` guard.
+pub fn place_desktop_zorder(show: isize, input: isize, anchor: smooth_platform::wins::DeskZOrder) {
+    let prev = ALLOW_DESK_ZORDER.replace(true);
+    let after = match anchor {
+        smooth_platform::wins::DeskZOrder::Above(w) => hwnd(w),
+        smooth_platform::wins::DeskZOrder::TopOfNormal => HWND_NOTOPMOST,
+        smooth_platform::wins::DeskZOrder::Bottom => HWND_BOTTOM,
+    };
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    unsafe {
+        let _ = SetWindowPos(hwnd(input), Some(after), 0, 0, 0, 0, flags);
+        let _ = SetWindowPos(hwnd(show), Some(hwnd(input)), 0, 0, 0, 0, flags);
+    }
+    ALLOW_DESK_ZORDER.set(prev);
 }
 fn takes_front(h: HWND) -> bool {
     unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 == 0 }
@@ -840,6 +895,27 @@ mod tests {
         }
         IDS.set([0; 3]);
         aim(vec![]);
+    }
+    #[test]
+    fn desktop_windowposchanging_blocks_external_zorder_changes() {
+        unsafe {
+            let w = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), None, WS_POPUP, 0, 0, 10, 10, None, None, None, None).unwrap();
+            let _ = SetPropW(w, DESK_PROP, Some(HANDLE(1 as _)));
+            let mut wp = WINDOWPOS { flags: SWP_NOMOVE | SWP_NOSIZE, ..Default::default() };
+            ALLOW_DESK_ZORDER.set(false);
+            let _ = proc(w, WM_WINDOWPOSCHANGING, WPARAM(0), LPARAM(&mut wp as *mut _ as isize));
+            assert!(wp.flags.contains(SWP_NOZORDER));
+
+            let mut wp2 = WINDOWPOS { flags: SWP_NOMOVE | SWP_NOSIZE, ..Default::default() };
+            ALLOW_DESK_ZORDER.set(true);
+            let _ = proc(w, WM_WINDOWPOSCHANGING, WPARAM(0), LPARAM(&mut wp2 as *mut _ as isize));
+            ALLOW_DESK_ZORDER.set(false);
+            assert!(!wp2.flags.contains(SWP_NOZORDER));
+
+            assert_eq!(proc(w, WM_MOUSEACTIVATE, WPARAM(0), LPARAM(0)).0, MA_NOACTIVATE as isize);
+            let _ = RemovePropW(w, DESK_PROP);
+            let _ = DestroyWindow(w);
+        }
     }
     #[test]
     fn utf16_cursor_handles_cjk_and_surrogates() {

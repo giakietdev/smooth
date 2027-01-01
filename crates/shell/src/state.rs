@@ -59,6 +59,7 @@ pub enum What {
     Note,
     Settings(Page),
     Welcome(u8),
+    DesktopBox(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -405,6 +406,11 @@ pub enum Act {
     ColorPicker,
     Quit,
     RestartExplorer,
+    DesktopCreate,
+    DesktopToggleHidden,
+    DesktopToggleCollapse(u32),
+    DesktopDelete(u32),
+    DesktopOpenItem(u32, usize),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -981,6 +987,10 @@ impl State {
             installed: false,
             settings_at: (0.0, 0.0),
         }
+    }
+    /// Stable monitor key (`MonitorName.path` or fallback device name) for `monitor`.
+    pub fn display_key(&self, monitor: isize) -> Option<&str> {
+        self.displays.iter().find(|d| d.monitor == monitor).map(|d| d.key.as_str())
     }
     /// Whether things move, or are where they belong at once.
     pub fn moves(&self) -> bool {
