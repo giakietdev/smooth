@@ -40,8 +40,6 @@ pub enum Backdrop {
 
 pub struct GlassStyle {
     pub backdrop: Backdrop,
-    /// Optional extra Gaussian blur sigma on `Backdrop::Live` (`0.0` leaves Taskbar/Overlay untouched).
-    pub blur: f32,
     /// None at all, if nobody wants one.
     shadow: Option<CompositionNineGridBrush>,
     shadow_reach: f32,
@@ -67,13 +65,7 @@ impl GlassStyle {
         };
         let shadow = if strength > 0.0 { Some(make()?) } else { None };
         let drop = (reach * 0.18).round();
-        Ok(GlassStyle { backdrop, blur: 0.0, shadow, shadow_reach: reach, shadow_drop: (way.0 * drop, way.1 * drop) })
-    }
-
-    /// Add extra live backdrop Gaussian blur (used only by Desktop Glass Folders for Acrylic frosting).
-    pub fn with_blur(mut self, sigma: f32) -> Self {
-        self.blur = if sigma.is_finite() { sigma.max(0.0) } else { 0.0 };
-        self
+        Ok(GlassStyle { backdrop, shadow, shadow_reach: reach, shadow_drop: (way.0 * drop, way.1 * drop) })
     }
 }
 
@@ -231,18 +223,17 @@ impl Glass {
         match &s.backdrop {
             Backdrop::Live => {
                 if let Ok(behind) = c.CreateHostBackdropBrush() {
-                    // Raw blur washes colours out; put some life back, with optional extra Acrylic blur.
-                    let sat = if p.dark { 1.55 } else { 1.35 };
-                    let make = |extra_blur: f32| -> Result<CompositionEffectBrush> {
+                    // Raw blur washes colours out; put some life back.
+                    // Note: chaining D2D GaussianBlur directly onto HostBackdropBrush renders black on Windows 11 DWM,
+                    // so keep only Saturation here and rely on the system backdrop blur.
+                    let make = || -> Result<CompositionEffectBrush> {
                         let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
-                        let input: IGraphicsEffectSource = if extra_blur > 0.0 { Effect::blur(src.cast::<IGraphicsEffectSource>()?, extra_blur).cast()? } else { src.cast()? };
-                        let fx = Effect::saturation(input, sat);
+                        let fx = Effect::saturation(src.cast::<IGraphicsEffectSource>()?, if p.dark { 1.55 } else { 1.35 });
                         let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
                         brush.SetSourceParameter(h!("behind"), &behind)?;
                         Ok(brush)
                     };
-                    let brush = if s.blur > 0.0 { make(s.blur).or_else(|_| make(0.0)) } else { make(0.0) };
-                    match brush {
+                    match make() {
                         Ok(b) => self.backdrop.SetBrush(&b)?,
                         Err(_) => self.backdrop.SetBrush(&behind)?,
                     }

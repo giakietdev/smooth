@@ -491,6 +491,38 @@ fn progress_moves(playing: bool, position: f64, duration: f64) -> bool {
     playing && duration > 0.0 && position < duration
 }
 
+/// Backdrop mode for Desktop Glass Folders, kept independent from Taskbar/Overlay so boxes remain
+/// translucent via blurred wallpaper even when Windows' system transparency toggle is off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeskBackdrop {
+    Live,
+    Wallpaper,
+    Solid,
+}
+
+fn desk_backdrop_mode(transparency: bool, contrast: bool, glass: Glass, live_glass: bool, saving: bool) -> DeskBackdrop {
+    if contrast || glass == Glass::Solid {
+        DeskBackdrop::Solid
+    } else if !transparency || glass == Glass::Wallpaper || !live_glass || saving {
+        DeskBackdrop::Wallpaper
+    } else {
+        DeskBackdrop::Live
+    }
+}
+
+/// Resolve `(solid, wallpaper)` arguments for `DeskLayer::restyle`/`recover`.
+/// When `Wallpaper` mode is selected but the blurred wallpaper is not loaded yet, temporarily fall back
+/// to `solid = true` rather than `Backdrop::Live` (which fails when Windows transparency is off).
+fn desk_restyle_inputs<T>(mode: DeskBackdrop, wall: Option<&T>) -> (bool, Option<&T>) {
+    match mode {
+        DeskBackdrop::Solid => (true, None),
+        DeskBackdrop::Wallpaper => match wall {
+            Some(b) => (false, Some(b)),
+            None => (true, None),
+        },
+        DeskBackdrop::Live => (false, None),
+    }
+}
 /// What a song is remembered by.
 fn song_key(t: &media::Track) -> String {
     format!("{}\n{}", t.title, lyrics::lookup_artist(&t.app, &t.artist))
@@ -2264,6 +2296,12 @@ impl App {
     fn wallpaper_glass(&self) -> bool {
         self.st.cfg.look.glass == Glass::Wallpaper || (self.st.cfg.look.glass == Glass::Live && (!util::live_glass() || self.st.saving()))
     }
+    fn desk_backdrop(&self) -> DeskBackdrop {
+        desk_backdrop_mode(self.st.look.transparency, self.st.contrast.is_some(), self.st.cfg.look.glass, util::live_glass(), self.st.saving())
+    }
+    fn desk_needs_wallpaper(&self) -> bool {
+        self.st.cfg.desktop.enabled && self.desk_backdrop() == DeskBackdrop::Wallpaper
+    }
     pub fn restyle(&mut self) {
         let solid = self.solid();
         let use_wall = self.wallpaper_glass();
@@ -2271,14 +2309,15 @@ impl App {
             let wall = self.walls.get(&s.m.id).filter(|_| use_wall);
             let _ = s.restyle(&self.st, self.motion, solid, wall);
         }
+        let desk_mode = self.desk_backdrop();
         for d in &mut self.desks {
-            let wall = self.walls.get(&d.m.id).filter(|_| use_wall);
-            let _ = d.restyle(&self.st, self.motion, solid, wall);
+            let (desk_solid, wall) = desk_restyle_inputs(desk_mode, self.walls.get(&d.m.id));
+            let _ = d.restyle(&self.st, self.motion, desk_solid, wall);
         }
         self.dirty = topic::ALL;
     }
     pub fn wallpaper(&self) {
-        let glass = self.wallpaper_glass();
+        let glass = self.wallpaper_glass() || self.desk_needs_wallpaper();
         // The accent colour needs the main screen only.
         let v: Vec<_> = if glass && !self.desks.is_empty() {
             self.desks.iter().map(|d| (d.m.id, d.m.x, d.m.y, d.m.w, d.m.h)).collect()
@@ -2364,9 +2403,10 @@ impl App {
             let wall = self.walls.get(&s.m.id).filter(|_| use_wall);
             let _ = s.restyle(&self.st, self.motion, solid, wall);
         }
+        let desk_mode = self.desk_backdrop();
         for d in &mut self.desks {
-            let wall = self.walls.get(&d.m.id).filter(|_| use_wall);
-            let _ = d.recover(&self.st, self.motion, solid, wall);
+            let (desk_solid, wall) = desk_restyle_inputs(desk_mode, self.walls.get(&d.m.id));
+            let _ = d.recover(&self.st, self.motion, desk_solid, wall);
         }
         self.dirty = topic::ALL;
     }
@@ -3974,6 +4014,9 @@ impl App {
                 let _ = d.restyle_opacity(&self.st);
             }
         }
+        if !was.desktop.enabled && now.desktop.enabled && self.desk_needs_wallpaper() {
+            self.wallpaper();
+        }
         if now.bar.zone(Island::Wallpaper).is_some() && was.bar.zone(Island::Wallpaper).is_none() {
             self.wallpaper();
         }
@@ -4712,5 +4755,33 @@ mod tests {
         assert!(!should_take_over(Run { trial: true, ..Default::default() }, true), "--try must never take over");
         assert!(!should_take_over(Run { trial: true, hands_off: true, ..Default::default() }, false));
         assert!(should_take_over(Run { hands_off: true, ..Default::default() }, false));
+    }
+
+    #[test]
+    fn desk_backdrop_mode_uses_wallpaper_when_windows_transparency_is_off() {
+        // High Contrast and explicit Glass::Solid always stay Solid.
+        assert_eq!(desk_backdrop_mode(true, true, Glass::Live, true, false), DeskBackdrop::Solid);
+        assert_eq!(desk_backdrop_mode(false, true, Glass::Wallpaper, true, false), DeskBackdrop::Solid);
+        assert_eq!(desk_backdrop_mode(true, false, Glass::Solid, true, false), DeskBackdrop::Solid);
+        assert_eq!(desk_backdrop_mode(false, false, Glass::Solid, true, false), DeskBackdrop::Solid);
+
+        // Windows Transparency OFF falls back to blurred Wallpaper for Desktop Folders (never Solid or Live).
+        assert_eq!(desk_backdrop_mode(false, false, Glass::Live, true, false), DeskBackdrop::Wallpaper);
+        assert_eq!(desk_backdrop_mode(false, false, Glass::Wallpaper, true, false), DeskBackdrop::Wallpaper);
+
+        // Explicit Wallpaper, unsupported live glass, or battery saver also use Wallpaper.
+        assert_eq!(desk_backdrop_mode(true, false, Glass::Wallpaper, true, false), DeskBackdrop::Wallpaper);
+        assert_eq!(desk_backdrop_mode(true, false, Glass::Live, false, false), DeskBackdrop::Wallpaper);
+        assert_eq!(desk_backdrop_mode(true, false, Glass::Live, true, true), DeskBackdrop::Wallpaper);
+
+        // Windows Transparency ON + Live + supported + not saving uses Live host backdrop.
+        assert_eq!(desk_backdrop_mode(true, false, Glass::Live, true, false), DeskBackdrop::Live);
+
+        // Restyle input resolution prevents falling back to Live while wallpaper blur is still loading.
+        let sample = 7u8;
+        assert_eq!(desk_restyle_inputs(DeskBackdrop::Solid, Some(&sample)), (true, None));
+        assert_eq!(desk_restyle_inputs(DeskBackdrop::Wallpaper, Some(&sample)), (false, Some(&sample)));
+        assert_eq!(desk_restyle_inputs(DeskBackdrop::Wallpaper, None::<&u8>), (true, None));
+        assert_eq!(desk_restyle_inputs(DeskBackdrop::Live, Some(&sample)), (false, None));
     }
 }

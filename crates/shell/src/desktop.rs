@@ -82,7 +82,7 @@ impl DeskLayer {
             gfx: gfx.clone(),
             _target: target,
             root,
-            style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st), (0.0, 1.0))?.with_blur(14.0 * scale),
+            style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st), (0.0, 1.0))?,
             wall: None,
             lens: Lens::new(gfx)?,
             boxes: HashMap::new(),
@@ -139,7 +139,7 @@ impl DeskLayer {
             }
             None => Backdrop::Live,
         };
-        self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st), (0.0, 1.0))?.with_blur(14.0 * self.scale);
+        self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st), (0.0, 1.0))?;
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
         let mut done = Ok(());
         for s in self.boxes.values_mut() {

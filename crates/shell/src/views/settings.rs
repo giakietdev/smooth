@@ -747,7 +747,7 @@ fn desktop(l: &mut List) {
         cfg.toggle_key,
         |c| c.desktop.toggle_key ^= true,
     );
-    if st.contrast.is_none() {
+    if st.contrast.is_none() && st.cfg.look.glass != Glass::Solid {
         let opacity = cfg.opacity.clamp(smooth_core::desktop::MIN_OPACITY, smooth_core::desktop::MAX_OPACITY);
         let at = (opacity - smooth_core::desktop::MIN_OPACITY) / (smooth_core::desktop::MAX_OPACITY - smooth_core::desktop::MIN_OPACITY);
         l.amount(desk_text("Box transparency", "Độ trong suốt khung"), &percent((opacity * 100.0).round() as u8), at, Slide::DesktopOpacity);
