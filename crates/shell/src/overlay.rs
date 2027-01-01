@@ -107,7 +107,7 @@ pub fn place_of(st: &State, sh: &Shared, ctx: Ctx, p: &Panel, apps: Option<Rect>
         What::StartFolder(_) => p.from.center(s.0, s.1),
         What::Note => p.from,
         What::Menu(_) => layout::at(st, ctx, p.from.x, p.from.y, s),
-        What::DesktopPicker(_) | What::DesktopRename(_) => {
+        What::DesktopPicker(_) | What::DesktopRename(_) | What::DesktopStyle(_) => {
             if p.from == Rect::default() {
                 layout::middle(ctx, s)
             } else {

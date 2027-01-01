@@ -7,6 +7,8 @@ pub const DEFAULT_SNAP: f32 = 12.0;
 pub const DEFAULT_OPACITY: f32 = 0.34;
 pub const MIN_OPACITY: f32 = 0.10;
 pub const MAX_OPACITY: f32 = 0.85;
+pub const ALLOWED_ICONS: [&str; 7] = ["folder", "code", "study", "game", "tools", "media", "bolt"];
+pub const COLOR_SWATCHES: [&str; 7] = ["#3b82f6", "#14b8a6", "#22c55e", "#f59e0b", "#f43f5e", "#8b5cf6", "#64748b"];
 pub const HEADER_H: f32 = 42.0;
 pub const MIN_W: f32 = 216.0;
 pub const MIN_H: f32 = 168.0;
@@ -62,6 +64,8 @@ impl DesktopCfg {
             }
             b.w = if b.w.is_finite() { b.w.max(MIN_W) } else { DEFAULT_W };
             b.h = if b.h.is_finite() { b.h.max(MIN_H) } else { DEFAULT_H };
+            b.icon = normalize_icon(&b.icon);
+            b.color = normalize_color(&b.color);
             b.items.retain(|item| match item {
                 DesktopItem::App { id } => !id.trim().is_empty(),
                 DesktopItem::Path { path, .. } => !path.trim().is_empty(),
@@ -82,13 +86,58 @@ pub struct DesktopBox {
     pub w: f32,
     pub h: f32,
     pub collapsed: bool,
+    /// Optional theme icon key (`""` = default `"folder"`).
+    pub icon: String,
+    /// Optional `#rrggbb` accent hex (`""` = system accent).
+    pub color: String,
     pub items: Vec<DesktopItem>,
 }
 
 impl Default for DesktopBox {
     fn default() -> Self {
-        Self { id: 0, title: String::new(), monitor: String::new(), x: 40.0, y: 40.0, w: DEFAULT_W, h: DEFAULT_H, collapsed: false, items: vec![] }
+        Self { id: 0, title: String::new(), monitor: String::new(), x: 40.0, y: 40.0, w: DEFAULT_W, h: DEFAULT_H, collapsed: false, icon: String::new(), color: String::new(), items: vec![] }
     }
+}
+
+/// Normalize a box icon key to `""` or one of `ALLOWED_ICONS`.
+pub fn normalize_icon(raw: &str) -> String {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || ALLOWED_ICONS.contains(&s.as_str()) {
+        s
+    } else {
+        String::new()
+    }
+}
+
+/// Normalize a box accent color to `""` or a canonical lowercase `#rrggbb` string.
+pub fn normalize_color(raw: &str) -> String {
+    let s = raw.trim();
+    if !s.starts_with('#') {
+        return String::new();
+    }
+    crate::color::Color::parse(s).map(|c| c.hex()).unwrap_or_default()
+}
+
+/// Update the normalized icon key on `box_id`. Returns `true` when the box existed and changed.
+pub fn set_box_icon(boxes: &mut [DesktopBox], box_id: u32, icon: &str) -> bool {
+    let Some(b) = boxes.iter_mut().find(|b| b.id == box_id) else { return false };
+    let next = normalize_icon(icon);
+    if b.icon == next {
+        return false;
+    }
+    b.icon = next;
+    true
+}
+
+/// Update the normalized `#rrggbb` color on `box_id`. Returns `true` when the box existed and changed.
+pub fn set_box_color(boxes: &mut [DesktopBox], box_id: u32, color: &str) -> bool {
+    let Some(b) = boxes.iter_mut().find(|b| b.id == box_id) else { return false };
+    let next = normalize_color(color);
+    if b.color == next {
+        return false;
+    }
+    b.color = next;
+    true
 }
 
 impl DesktopBox {
@@ -478,5 +527,31 @@ mod tests {
             cfg.repair();
             assert_eq!(cfg.opacity, expected, "raw={raw}");
         }
+    }
+
+    #[test]
+    fn desktop_box_icon_and_color_repair_and_setters() {
+        let mut cfg = DesktopCfg {
+            boxes: vec![
+                DesktopBox { id: 1, icon: " CODE ".into(), color: " #3B82F6 ".into(), ..Default::default() },
+                DesktopBox { id: 2, icon: "unknown-icon".into(), color: "3b82f6".into(), ..Default::default() },
+                DesktopBox { id: 3, icon: "media".into(), color: "#zz1122".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        cfg.repair();
+        assert_eq!((cfg.boxes[0].icon.as_str(), cfg.boxes[0].color.as_str()), ("code", "#3b82f6"));
+        assert_eq!((cfg.boxes[1].icon.as_str(), cfg.boxes[1].color.as_str()), ("", ""));
+        assert_eq!((cfg.boxes[2].icon.as_str(), cfg.boxes[2].color.as_str()), ("media", ""));
+
+        assert!(set_box_icon(&mut cfg.boxes, 2, "bolt"));
+        assert!(!set_box_icon(&mut cfg.boxes, 2, "bolt"), "unchanged returns false");
+        assert!(!set_box_icon(&mut cfg.boxes, 99, "game"), "missing box returns false");
+        assert_eq!(cfg.boxes[1].icon, "bolt");
+
+        assert!(set_box_color(&mut cfg.boxes, 2, "#F43F5E"));
+        assert_eq!(cfg.boxes[1].color, "#f43f5e");
+        assert!(set_box_color(&mut cfg.boxes, 2, "invalid"), "invalid resets to default empty");
+        assert_eq!(cfg.boxes[1].color, "");
     }
 }

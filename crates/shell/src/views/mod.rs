@@ -81,6 +81,7 @@ pub fn title(st: &State, w: &What) -> String {
         }
         What::DesktopPicker(_) => desktop::desk_text("Add apps", "Thêm ứng dụng").into(),
         What::DesktopRename(_) => desktop::desk_text("Rename box", "Đổi tên khung").into(),
+        What::DesktopStyle(_) => desktop::desk_text("Icon & color", "Đổi icon & màu").into(),
         What::Switcher => tr("Switch windows").into(),
         What::Menu(Menu::Uninstall(id)) => menu::question(st, id),
         What::Menu(Menu::End(p)) => menu::ending(st, p),
@@ -137,6 +138,7 @@ pub fn topics(w: &What) -> u32 {
         What::DesktopBox(_) => DESKTOP | ICONS | APPS,
         What::DesktopPicker(_) => DESKTOP | APPS | ICONS | EDIT | VIEW,
         What::DesktopRename(_) => DESKTOP | EDIT | VIEW,
+        What::DesktopStyle(_) => DESKTOP | VIEW,
     }
 }
 
@@ -207,6 +209,7 @@ pub fn key(st: &State, w: &What, monitor: isize) -> Key {
         What::DesktopBox(id) => (format!("deskbox:{id}"), String::new()),
         What::DesktopPicker(id) => (format!("deskpick:{id}"), String::new()),
         What::DesktopRename(id) => (format!("deskren:{id}"), String::new()),
+        What::DesktopStyle(id) => (format!("deskstyle:{id}"), String::new()),
         w => (format!("{w:?}"), String::new()),
     };
     Key { shell, content }
@@ -237,6 +240,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::DesktopBox(id) => desktop::size(st, *id),
         What::DesktopPicker(_) => desktop::picker_size(ctx),
         What::DesktopRename(_) => desktop::RENAME_SIZE,
+        What::DesktopStyle(_) => desktop::STYLE_SIZE,
     }
 }
 
@@ -253,7 +257,7 @@ fn swatch(t: &str) -> Option<smooth_core::color::Color> {
 pub fn radius(st: &State, what: &What, (w, h): (f32, f32)) -> f32 {
     let round = match what {
         What::Island(_) => (w.min(h) / 2.0).min(24.0),
-        What::Menu(_) | What::Widget(smooth_core::config::Island::Tray) | What::DesktopBox(_) | What::DesktopPicker(_) | What::DesktopRename(_) => 18.0,
+        What::Menu(_) | What::Widget(smooth_core::config::Island::Tray) | What::DesktopBox(_) | What::DesktopPicker(_) | What::DesktopRename(_) | What::DesktopStyle(_) => 18.0,
         What::Carried(_) => 15.0,
         What::Tip(_) => 11.0,
         What::Widget(_) | What::Weather | What::Calendar | What::Windows(_) | What::Note => 24.0,
@@ -292,6 +296,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::DesktopBox(id) => desktop::draw_box(ui, *id),
         What::DesktopPicker(id) => desktop::draw_picker(ui, *id),
         What::DesktopRename(id) => desktop::draw_rename(ui, *id),
+        What::DesktopStyle(id) => desktop::draw_style(ui, *id),
     }
 }
 

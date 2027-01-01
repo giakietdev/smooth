@@ -397,6 +397,7 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             vec![
                 i(g::ADD, super::desktop::desk_text("Add apps", "Thêm ứng dụng"), Act::DesktopOpenPicker(*id)),
                 i(g::EDIT, super::desktop::desk_text("Rename box", "Đổi tên khung"), Act::DesktopOpenRename(*id)),
+                i(g::BRUSH, super::desktop::desk_text("Icon & color", "Đổi icon & màu"), Act::DesktopOpenStyle(*id)),
                 i(col_gl, col_label, Act::DesktopToggleCollapse(*id)),
                 i(lock_gl, super::desktop::desk_text("Lock box positions", "Khóa vị trí khung"), Act::DesktopToggleLock),
                 None,
@@ -583,10 +584,12 @@ mod tests {
         });
         let box_menu = items(&st, crate::ui::tests::screen(1080.0), &Menu::DesktopBox(7));
         let box_items: Vec<_> = box_menu.into_iter().flatten().collect();
-        assert_eq!(box_items.len(), 5);
-        assert_eq!(box_items[2].glyph, g::DOWN, "collapsed box offers Expand");
-        assert_eq!(box_items[3].glyph, g::CHECK, "locked state shows checkmark");
-        assert!(box_items[4].bad, "delete box is styled as destructive");
+        assert_eq!(box_items.len(), 6);
+        assert_eq!(box_items[2].glyph, g::BRUSH, "box menu offers Icon & color");
+        assert!(matches!(box_items[2].act, Act::DesktopOpenStyle(7)));
+        assert_eq!(box_items[3].glyph, g::DOWN, "collapsed box offers Expand");
+        assert_eq!(box_items[4].glyph, g::CHECK, "locked state shows checkmark");
+        assert!(box_items[5].bad, "delete box is styled as destructive");
 
         let item_menu = items(&st, crate::ui::tests::screen(1080.0), &Menu::DesktopItem(7, 0));
         let item_rows: Vec<_> = item_menu.into_iter().flatten().collect();

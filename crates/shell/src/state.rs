@@ -62,6 +62,7 @@ pub enum What {
     DesktopBox(u32),
     DesktopPicker(u32),
     DesktopRename(u32),
+    DesktopStyle(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -442,6 +443,9 @@ pub enum Act {
     DesktopOpenItem(u32, usize),
     DesktopOpenPicker(u32),
     DesktopOpenRename(u32),
+    DesktopOpenStyle(u32),
+    DesktopSetIcon(u32, String),
+    DesktopSetColor(u32, String),
     DesktopToggleApp(u32, String),
     DesktopRemoveItem(u32, usize),
     DesktopMoveToMonitor(u32, String),

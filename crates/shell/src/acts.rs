@@ -90,6 +90,8 @@ fn brings_nothing(a: &Act) -> bool {
             | Act::DesktopDelete(_)
             | Act::DesktopRemoveItem(..)
             | Act::DesktopMoveToMonitor(..)
+            | Act::DesktopSetIcon(..)
+            | Act::DesktopSetColor(..)
     )
 }
 
@@ -822,7 +824,7 @@ impl App {
                 self.set(|c| {
                     c.desktop.enabled = true;
                     c.desktop.hidden = false;
-                    c.desktop.boxes.push(smooth_core::desktop::DesktopBox { id, title, monitor: mon_key, x: r.x, y: r.y, w: r.w, h: r.h, collapsed: false, items: vec![] });
+                    c.desktop.boxes.push(smooth_core::desktop::DesktopBox { id, title, monitor: mon_key, x: r.x, y: r.y, w: r.w, h: r.h, ..Default::default() });
                 });
             }
             Act::DesktopToggleHidden => {
@@ -872,6 +874,20 @@ impl App {
             Act::DesktopOpenRename(id) => {
                 let anchor = if self.screen(at.monitor).is_some() { Some(rect(at.x, at.y, 0.0, 0.0)) } else { Some(Rect::default()) };
                 self.open(What::DesktopRename(id), Some(at.monitor), anchor);
+            }
+            Act::DesktopOpenStyle(id) => {
+                let anchor = if self.screen(at.monitor).is_some() { Some(rect(at.x, at.y, 0.0, 0.0)) } else { Some(Rect::default()) };
+                self.open(What::DesktopStyle(id), Some(at.monitor), anchor);
+            }
+            Act::DesktopSetIcon(id, icon) => {
+                self.set(|c| {
+                    smooth_core::desktop::set_box_icon(&mut c.desktop.boxes, id, &icon);
+                });
+            }
+            Act::DesktopSetColor(id, color) => {
+                self.set(|c| {
+                    smooth_core::desktop::set_box_color(&mut c.desktop.boxes, id, &color);
+                });
             }
             Act::DesktopToggleApp(box_id, app_id) => {
                 self.set(|c| {

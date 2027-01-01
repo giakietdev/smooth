@@ -2015,15 +2015,23 @@ mod tests {
             w: 320.0,
             h: 280.0,
             collapsed: false,
+            icon: "code".into(),
+            color: "#3b82f6".into(),
             items: vec![DesktopItem::App { id: "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".into() }, DesktopItem::Path { path: r"C:\Tools\Notes.lnk".into(), label: "Notes".into() }],
         });
         let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
         assert_eq!(saved.desktop, c.desktop);
 
-        let repaired = Config::parse("[desktop]\nsnap = 999\n[[desktop.boxes]]\nid = 0\ntitle = \"Small\"\nw = 50\nh = 40\n");
+        let repaired = Config::parse("[desktop]\nsnap = 999\nopacity = 4.0\n[[desktop.boxes]]\nid = 0\ntitle = \"Small\"\nw = 50\nh = 40\nicon = \"invalid\"\ncolor = \"not-hex\"\n");
         assert_eq!(repaired.desktop.snap, 48.0);
+        assert_eq!(repaired.desktop.opacity, crate::desktop::MAX_OPACITY);
         assert_eq!(repaired.desktop.boxes.len(), 1);
         assert!(repaired.desktop.boxes[0].id > 0);
         assert_eq!((repaired.desktop.boxes[0].w, repaired.desktop.boxes[0].h), (MIN_W, MIN_H));
+        assert_eq!((repaired.desktop.boxes[0].icon.as_str(), repaired.desktop.boxes[0].color.as_str()), ("", ""));
+
+        let old_box = Config::parse("[desktop]\nenabled = true\n[[desktop.boxes]]\nid = 5\ntitle = \"Legacy\"\n");
+        assert_eq!(old_box.desktop.opacity, crate::desktop::DEFAULT_OPACITY);
+        assert_eq!((old_box.desktop.boxes[0].icon.as_str(), old_box.desktop.boxes[0].color.as_str()), ("", ""));
     }
 }

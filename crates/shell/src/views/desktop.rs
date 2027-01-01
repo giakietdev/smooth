@@ -1,13 +1,49 @@
-//! Desktop Glass Folders views: box chrome/grid, searchable app picker, and rename popover.
+//! Desktop Glass Folders views: box chrome/grid, searchable app picker, rename, and style popovers.
 use crate::state::*;
 use crate::ui::*;
-use smooth_core::desktop::{grid_cols, grid_content_h, path_label, DesktopItem, BODY_PAD, DEFAULT_H, DEFAULT_W, HEADER_H, MIN_H, MIN_W, TILE_H};
+use smooth_core::color::Color;
+use smooth_core::desktop::{grid_cols, grid_content_h, path_label, DesktopItem, BODY_PAD, COLOR_SWATCHES, DEFAULT_H, DEFAULT_W, HEADER_H, MIN_H, MIN_W, TILE_H};
 use smooth_core::i18n::tr;
 use smooth_core::rect;
 use smooth_core::search;
 
 pub const RENAME_SIZE: (f32, f32) = (280.0, 96.0);
+pub const STYLE_SIZE: (f32, f32) = (296.0, 164.0);
 const PICKER_ROW: f32 = 40.0;
+
+const ICON_PRESETS: [(&str, char, &str, &str); 7] = [
+    ("folder", g::FOLDER, "Folder", "Thư mục"),
+    ("code", g::CODE, "Code", "Lập trình"),
+    ("study", g::TODO, "Study", "Học tập"),
+    ("game", g::GAMEPAD, "Games", "Trò chơi"),
+    ("tools", g::SLIDERS, "Tools", "Công cụ"),
+    ("media", g::HEADPHONES, "Media", "Giải trí"),
+    ("bolt", g::BOLT, "Quick", "Tiện ích"),
+];
+
+const SWATCH_NAMES: [(&str, &str); 7] =
+    [("Blue", "Xanh dương"), ("Teal", "Xanh ngọc"), ("Emerald", "Xanh lá"), ("Amber", "Vàng hổ phách"), ("Rose", "Hồng san hô"), ("Violet", "Tím oải hương"), ("Slate", "Xám đá")];
+
+/// Map a box icon key to its Segoe Fluent glyph.
+pub fn box_icon_glyph(icon: &str) -> char {
+    ICON_PRESETS.iter().find(|(k, ..)| *k == icon).map_or(g::FOLDER, |(_, gl, ..)| *gl)
+}
+
+/// Resolve a box's accent color, keeping High Contrast themes untouched and ensuring contrast on glass.
+pub fn box_accent(st: &State, color: &str) -> Color {
+    if st.pal.edge.is_some() {
+        return st.pal.accent;
+    }
+    let Some(mut c) = Color::parse(color) else { return st.pal.accent };
+    if st.pal.dark {
+        c = smooth_core::color::readable(c);
+    } else {
+        while c.contrast(Color::WHITE) < 3.2 {
+            c = c.mix(Color::BLACK, 0.08);
+        }
+    }
+    c
+}
 
 pub fn picker_size(ctx: Ctx) -> (f32, f32) {
     (360.0_f32.min((ctx.w - 24.0).max(240.0)), 440.0_f32.min((ctx.h - 90.0).max(240.0)))
@@ -58,8 +94,16 @@ fn header_btn(ui: &mut Ui, r: smooth_core::Rect, glyph: char, tip: &str, act: Ac
 
 pub fn draw_box(ui: &mut Ui, id: u32) {
     let Some(b) = ui.st.cfg.desktop.boxes.iter().find(|b| b.id == id) else { return };
-    let accent = ui.c.accent;
-    let mut a = ui.p.area();
+    let accent = box_accent(ui.st, &b.color);
+    let box_glyph = box_icon_glyph(&b.icon);
+    let full = ui.p.area();
+    if ui.c.edge.is_none() {
+        let rad = crate::views::radius(ui.st, &What::DesktopBox(id), (full.w, full.h));
+        let wash_h = if b.collapsed { full.h } else { (HEADER_H + 24.0).min(full.h) };
+        let top_alpha = if b.color.is_empty() { 0.08 } else { 0.12 };
+        ui.p.fill_gradient(rect(full.x, full.y, full.w, wash_h), rad, &[(0.0, accent.alpha(top_alpha)), (1.0, accent.alpha(0.0))], false);
+    }
+    let mut a = full;
     let head = a.cut_top(HEADER_H);
 
     let mut controls = head.inset(10.0, 0.0);
@@ -84,7 +128,7 @@ pub fn draw_box(ui: &mut Ui, id: u32) {
     } else {
         ui.p.fill(pill_r, 7.0, accent.alpha(if ui.c.dark { 0.18 } else { 0.14 }));
     }
-    ui.p.icon(g::FOLDER, pill_r, 13.0, accent);
+    ui.p.icon(box_glyph, pill_r, 13.0, accent);
     controls.cut_left(8.0);
     controls.cut_right(6.0);
 
@@ -140,7 +184,7 @@ pub fn draw_box(ui: &mut Ui, id: u32) {
         } else {
             ui.p.fill(icon_box, 10.0, ui.c.text.alpha(if ui.c.dark { 0.055 } else { 0.045 }));
         }
-        ui.p.icon(g::ADD, icon_box, 16.0, ui.c.faint);
+        ui.p.icon(box_glyph, icon_box, 16.0, ui.c.faint);
         ui.center(desk_text("Drop files here or click + to add", "Kéo thả tệp hoặc bấm + để thêm"), rect(cluster.x, icon_box.bottom() + 6.0, cluster.w, 18.0), 12.0, 400, ui.c.dim);
         return;
     }
@@ -154,7 +198,7 @@ pub fn body_box(ui: &mut Ui, id: u32) {
     if b.items.is_empty() {
         return;
     }
-    let accent = ui.c.accent;
+    let accent = box_accent(ui.st, &b.color);
     let area = ui.p.area();
     let cols = grid_cols(area.w);
     let cell_w = area.w / cols as f32;
@@ -267,6 +311,69 @@ pub fn draw_rename(ui: &mut Ui, _box_id: u32) {
     ui.field(row, Field::DesktopTitle, desk_text("Box name", "Tên khung"), None, 13.0);
 }
 
+pub fn draw_style(ui: &mut Ui, box_id: u32) {
+    let Some(b) = ui.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id) else { return };
+    let cur_icon = if b.icon.is_empty() { "folder" } else { b.icon.as_str() };
+    let cur_color = b.color.as_str();
+    let accent = box_accent(ui.st, cur_color);
+
+    let mut a = ui.p.area().inset(14.0, 12.0);
+    let mut head = a.cut_top(24.0);
+    ui.icon_button(head.cut_right(24.0).center(24.0, 24.0), g::CLOSE, tr("Close"), Act::Close);
+    ui.text(desk_text("Icon & color", "Đổi icon & màu"), head, 13.5, 600, ui.c.text);
+
+    a.cut_top(6.0);
+    ui.text(desk_text("Icon", "Biểu tượng"), a.cut_top(15.0), 11.5, 500, ui.c.dim);
+    a.cut_top(3.0);
+    let mut icon_row = a.cut_top(36.0);
+    for (idx, &(key, glyph, en, vi)) in ICON_PRESETS.iter().enumerate() {
+        let cell = icon_row.cut_left(34.0);
+        if idx + 1 < ICON_PRESETS.len() {
+            icon_row.cut_left(5.0);
+        }
+        let selected = cur_icon == key;
+        if selected {
+            if ui.c.edge.is_some() {
+                ui.chosen(cell, 10.0, 0.0);
+            } else {
+                ui.p.fill(cell, 10.0, accent.alpha(if ui.c.dark { 0.22 } else { 0.16 }));
+                ui.p.stroke(cell.inset(0.75, 0.75), 9.25, 1.5, accent);
+            }
+        } else {
+            ui.plate(cell, 10.0, ui.c.well);
+        }
+        ui.p.icon(glyph, cell, 15.0, if selected { accent } else { ui.c.text });
+        let label = desk_text(en, vi);
+        let value = if key == "folder" { String::new() } else { key.to_owned() };
+        let s = ui.spot(cell, label, 10.0, Act::DesktopSetIcon(box_id, value));
+        s.role = Role::Radio(selected);
+        s.tip = Some(label.into());
+    }
+
+    a.cut_top(8.0);
+    ui.text(desk_text("Accent color", "Màu nhấn"), a.cut_top(15.0), 11.5, 500, ui.c.dim);
+    a.cut_top(3.0);
+    let mut color_row = a.cut_top(30.0);
+    let cell_w = color_row.w / (COLOR_SWATCHES.len() + 1) as f32;
+    let default_accent = ui.c.accent;
+    let swatches = std::iter::once(("", desk_text("Automatic", "Mặc định"), default_accent, true))
+        .chain(COLOR_SWATCHES.iter().zip(SWATCH_NAMES).map(move |(&hex, (en, vi))| (hex, desk_text(en, vi), Color::parse(hex).unwrap_or(default_accent), false)));
+    for (hex, label, col, is_auto) in swatches {
+        let cell = color_row.cut_left(cell_w);
+        let selected = cur_color.eq_ignore_ascii_case(hex);
+        ui.p.circle(cell.cx(), cell.cy(), 10.5, col);
+        if is_auto {
+            ui.center("A", cell, 10.5, 700, ui.c.on_accent);
+        }
+        if selected {
+            ui.p.ring(cell.cx(), cell.cy(), 13.5, 1.8, 1.0, ui.c.text, ui.c.text);
+        }
+        let s = ui.spot(cell, label, 14.0, Act::DesktopSetColor(box_id, hex.to_owned()));
+        s.role = Role::Radio(selected);
+        s.tip = Some(label.into());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,5 +400,74 @@ mod tests {
 
         let vsc: Vec<&str> = filter_apps(&apps, "vsc").into_iter().map(|a| a.name.as_str()).collect();
         assert_eq!(vsc, vec!["Visual Studio Code"]);
+    }
+
+    #[test]
+    fn box_icon_glyph_maps_all_seven_presets_and_defaults() {
+        assert_eq!(box_icon_glyph(""), g::FOLDER);
+        assert_eq!(box_icon_glyph("folder"), g::FOLDER);
+        assert_eq!(box_icon_glyph("code"), g::CODE);
+        assert_eq!(box_icon_glyph("study"), g::TODO);
+        assert_eq!(box_icon_glyph("game"), g::GAMEPAD);
+        assert_eq!(box_icon_glyph("tools"), g::SLIDERS);
+        assert_eq!(box_icon_glyph("media"), g::HEADPHONES);
+        assert_eq!(box_icon_glyph("bolt"), g::BOLT);
+        assert_eq!(box_icon_glyph("invalid"), g::FOLDER);
+    }
+
+    #[test]
+    fn style_popover_emits_icon_and_color_actions_that_update_box() {
+        let easel = crate::ui::tests::Easel::new();
+        let mut st = crate::ui::tests::state();
+        st.cfg.desktop.boxes.push(smooth_core::desktop::DesktopBox { id: 4, title: "Dev".into(), ..Default::default() });
+        let out = easel.draw(&st, crate::ui::tests::screen(1080.0), STYLE_SIZE, |ui| draw_style(ui, 4));
+        let icon_acts: Vec<(u32, String)> = out
+            .spots
+            .iter()
+            .filter_map(|s| match &s.act {
+                Act::DesktopSetIcon(id, icon) => Some((*id, icon.clone())),
+                _ => None,
+            })
+            .collect();
+        let color_acts: Vec<(u32, String)> = out
+            .spots
+            .iter()
+            .filter_map(|s| match &s.act {
+                Act::DesktopSetColor(id, color) => Some((*id, color.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(icon_acts.len(), 7, "7 icon choices");
+        assert_eq!(color_acts.len(), 8, "auto + 7 color swatches");
+        assert!(out.spots.iter().any(|s| matches!(s.act, Act::Close)), "close button present");
+
+        let (id, icon) = icon_acts.iter().find(|(_, k)| k == "code").unwrap();
+        assert!(smooth_core::desktop::set_box_icon(&mut st.cfg.desktop.boxes, *id, icon));
+        let (id, color) = color_acts.iter().find(|(_, c)| c == "#8b5cf6").unwrap();
+        assert!(smooth_core::desktop::set_box_color(&mut st.cfg.desktop.boxes, *id, color));
+        assert_eq!((st.cfg.desktop.boxes[0].icon.as_str(), st.cfg.desktop.boxes[0].color.as_str()), ("code", "#8b5cf6"));
+    }
+
+    #[test]
+    fn desktop_box_header_offers_more_menu_add_and_collapse_and_renders_running_apps() {
+        let easel = crate::ui::tests::Easel::new();
+        let mut st = crate::ui::tests::state();
+        st.tasks.push(smooth_core::tasks::Task { id: "app.code".into(), windows: vec![101], pinned: false });
+        st.cfg.desktop.boxes.push(smooth_core::desktop::DesktopBox {
+            id: 9,
+            title: "Dev".into(),
+            icon: "code".into(),
+            color: "#3b82f6".into(),
+            items: vec![DesktopItem::App { id: "app.code".into() }],
+            ..Default::default()
+        });
+        let box_out = easel.draw(&st, crate::ui::tests::screen(1080.0), (DEFAULT_W, DEFAULT_H), |ui| draw_box(ui, 9));
+        assert!(box_out.spots.iter().any(|s| matches!(s.act, Act::Open(What::Menu(Menu::DesktopBox(9))))), "••• opens DesktopBox menu");
+        assert!(box_out.spots.iter().any(|s| matches!(s.act, Act::DesktopOpenPicker(9))), "+ opens app picker");
+        assert!(box_out.spots.iter().any(|s| matches!(s.act, Act::DesktopToggleCollapse(9))), "collapse button present");
+        let (body_rect, body_h) = box_out.body.expect("non-empty box declares scrollable body");
+        let body_out = easel.draw(&st, crate::ui::tests::screen(1080.0), (body_rect.w, body_h), |ui| body_box(ui, 9));
+        assert_eq!(body_out.spots.len(), 1);
+        assert!(matches!(body_out.spots[0].act, Act::DesktopOpenItem(9, 0)));
     }
 }
