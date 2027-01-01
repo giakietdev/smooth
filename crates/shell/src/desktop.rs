@@ -22,6 +22,17 @@ use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::*;
 use windows_numerics::Vector2;
 
+/// Bottom-right resize handle hit area in DIP.
+pub const RESIZE_GRIP: f32 = 14.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeskZone {
+    Spot(Place),
+    Header,
+    ResizeSe,
+    Body,
+}
+
 pub struct DeskLayer {
     pub m: Monitor,
     pub key: String,
@@ -149,7 +160,7 @@ impl DeskLayer {
     }
 
     /// Sync surfaces for boxes belonging to this monitor. Returns `true` when the layer just became visible.
-    pub fn refresh(&mut self, st: &State, motion: Motion, dirty: u32) -> Result<bool> {
+    pub fn refresh(&mut self, st: &State, motion: Motion, dirty: u32, active_box: Option<u32>) -> Result<bool> {
         let active: Vec<&smooth_core::desktop::DesktopBox> =
             if st.cfg.desktop.enabled && !st.cfg.desktop.hidden { st.cfg.desktop.boxes.iter().filter(|b| b.monitor == self.key || (self.m.primary && b.monitor.is_empty())).collect() } else { vec![] };
 
@@ -172,7 +183,8 @@ impl DeskLayer {
             let r = clamp_box(b.rect(), work, b.collapsed);
             let what = What::DesktopBox(b.id);
             if let Some(s) = self.boxes.get_mut(&b.id) {
-                if let Err(e) = s.update(&cx, &what, r, dirty, motion.follow()) {
+                let spring = if active_box == Some(b.id) { None } else { motion.follow() };
+                if let Err(e) = s.update(&cx, &what, r, dirty, spring) {
                     if failed.is_ok() {
                         failed = Err(e);
                     }
@@ -255,6 +267,29 @@ impl DeskLayer {
             }
         }
         None
+    }
+
+    pub fn hit_zone(&self, st: &State, x: f32, y: f32) -> Option<(u32, DeskZone)> {
+        for id in self.order.iter().rev() {
+            let Some(s) = self.boxes.get(id) else { continue };
+            let Some((lx, ly)) = s.local(x, y) else { continue };
+            let collapsed = st.cfg.desktop.boxes.iter().find(|b| b.id == *id).is_some_and(|b| b.collapsed);
+            if !st.cfg.desktop.locked && !collapsed && lx >= s.rect.w - RESIZE_GRIP && ly >= s.rect.h - RESIZE_GRIP {
+                return Some((*id, DeskZone::ResizeSe));
+            }
+            if let Some(place) = s.page.hit(lx, ly) {
+                return Some((*id, DeskZone::Spot(place)));
+            }
+            if ly < HEADER_H {
+                return Some((*id, DeskZone::Header));
+            }
+            return Some((*id, DeskZone::Body));
+        }
+        None
+    }
+
+    pub fn box_rect(&self, box_id: u32) -> Option<Rect> {
+        self.boxes.get(&box_id).map(|s| s.rect)
     }
 
     pub fn spot(&self, box_id: u32, p: Place) -> Option<(&Spot, Rect)> {

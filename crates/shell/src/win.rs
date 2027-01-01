@@ -140,11 +140,28 @@ pub fn wheel_lines() -> u32 {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cursor {
+    Arrow,
+    Text,
+    Move,
+    ResizeSe,
+}
+
+fn cursor_resource(kind: Cursor) -> PCWSTR {
+    match kind {
+        Cursor::Arrow => IDC_ARROW,
+        Cursor::Text => IDC_IBEAM,
+        Cursor::Move => IDC_SIZEALL,
+        Cursor::ResizeSe => IDC_SIZENWSE,
+    }
+}
+
 thread_local! {
     /// Asked once, until a setting of Windows changes.
     static LINES: Cell<Option<u32>> = const { Cell::new(None) };
     static QUEUE: RefCell<VecDeque<Ev>> = const { RefCell::new(VecDeque::new()) };
-    static TEXT_CURSOR: Cell<bool> = const { Cell::new(false) };
+    static CURSOR: Cell<Cursor> = const { Cell::new(Cursor::Arrow) };
     static HIGH: Cell<u16> = const { Cell::new(0) };
     static CALLED: Cell<bool> = const { Cell::new(false) };
     static WATCHED: Cell<isize> = const { Cell::new(0) };
@@ -196,15 +213,19 @@ fn finger(w: WPARAM) -> bool {
     let mut t = POINTER_INPUT_TYPE::default();
     unsafe { GetPointerType((w.0 & 0xffff) as u32, &mut t).is_ok() && t == PT_TOUCH }
 }
-/// The pointer over text: a text cursor.
-pub fn text_cursor(on: bool) {
-    if TEXT_CURSOR.replace(on) != on {
+/// Set the active mouse cursor shape for our windows.
+pub fn set_cursor(kind: Cursor) {
+    if CURSOR.replace(kind) != kind {
         unsafe {
-            if let Ok(c) = LoadCursorW(None, if on { IDC_IBEAM } else { IDC_ARROW }) {
+            if let Ok(c) = LoadCursorW(None, cursor_resource(kind)) {
                 SetCursor(Some(c));
             }
         }
     }
+}
+/// The pointer over text: a text cursor.
+pub fn text_cursor(on: bool) {
+    set_cursor(if on { Cursor::Text } else { Cursor::Arrow });
 }
 
 fn call_message() -> u32 {
@@ -267,7 +288,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 push(Ev::Wheel(me, Wheel::new((w.0 >> 16) as i16 as i32), x, y));
             }
             WM_SETCURSOR => {
-                if let Ok(c) = LoadCursorW(None, if TEXT_CURSOR.get() { IDC_IBEAM } else { IDC_ARROW }) {
+                if let Ok(c) = LoadCursorW(None, cursor_resource(CURSOR.get())) {
                     SetCursor(Some(c));
                 }
                 return LRESULT(1);
@@ -1045,5 +1066,20 @@ mod tests {
             let _ = GdiFlush();
             assert_eq!(GetRgnBox(rgn, &mut rc), RGN_ERROR, "region handle must be freed when SetWindowRgn fails");
         }
+    }
+    #[test]
+    fn cursor_resource_maps_arrow_text_move_and_resize() {
+        assert_eq!(cursor_resource(Cursor::Arrow), IDC_ARROW);
+        assert_eq!(cursor_resource(Cursor::Text), IDC_IBEAM);
+        assert_eq!(cursor_resource(Cursor::Move), IDC_SIZEALL);
+        assert_eq!(cursor_resource(Cursor::ResizeSe), IDC_SIZENWSE);
+        text_cursor(true);
+        assert_eq!(CURSOR.get(), Cursor::Text);
+        set_cursor(Cursor::ResizeSe);
+        assert_eq!(CURSOR.get(), Cursor::ResizeSe);
+        set_cursor(Cursor::Move);
+        assert_eq!(CURSOR.get(), Cursor::Move);
+        text_cursor(false);
+        assert_eq!(CURSOR.get(), Cursor::Arrow);
     }
 }

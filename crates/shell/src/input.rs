@@ -78,6 +78,20 @@ pub enum Grab {
         label: String,
         button: Button,
     },
+    /// Dragging a Desktop Glass Folder by its header.
+    DeskMove {
+        win: isize,
+        box_id: u32,
+        grip: (f32, f32),
+        orig: (f32, f32),
+    },
+    /// Resizing a Desktop Glass Folder from its bottom-right corner.
+    DeskResize {
+        win: isize,
+        box_id: u32,
+        start: (f32, f32),
+        orig: (f32, f32),
+    },
 }
 
 /// Where something from another program can go when it rests on something of the bar.
@@ -143,7 +157,24 @@ impl App {
     }
     fn desk_point(&mut self, dn: usize, at: Option<(f32, f32)>) {
         let win = self.desks[dn].input;
-        let hit = at.and_then(|(x, y)| self.desks[dn].hit(x, y)).map(|(id, p)| (win, id, p));
+        let zone = at.and_then(|(x, y)| self.desks[dn].hit_zone(&self.st, x, y));
+        let hit = zone.map(|(id, z)| {
+            (
+                win,
+                id,
+                match z {
+                    crate::desktop::DeskZone::Spot(p) => Some(p),
+                    _ => None,
+                },
+            )
+        });
+        if matches!(self.grab, Grab::None) {
+            let cursor = match zone {
+                Some((_, crate::desktop::DeskZone::ResizeSe)) => win::Cursor::ResizeSe,
+                _ => win::Cursor::Arrow,
+            };
+            win::set_cursor(cursor);
+        }
         if hit == self.desk_hover {
             return;
         }
@@ -213,9 +244,34 @@ impl App {
     fn moved(&mut self, h: isize, sx: i32, sy: i32) {
         if let Some(dn) = self.desk_index(h) {
             self.last = (sx, sy);
-            if matches!(self.grab, Grab::None) {
-                let (x, y) = self.desks[dn].desktop_point(sx, sy);
-                self.desk_point(dn, Some((x, y)));
+            let (x, y) = self.desks[dn].desktop_point(sx, sy);
+            match &self.grab {
+                Grab::None => self.desk_point(dn, Some((x, y))),
+                Grab::DeskMove { win, box_id, grip, .. } if *win == h => {
+                    let (box_id, grip) = (*box_id, *grip);
+                    let work = self.desks[dn].work_rect(&self.st);
+                    let step = self.st.cfg.desktop.snap;
+                    if let Some(b) = self.st.cfg.desktop.boxes.iter_mut().find(|b| b.id == box_id) {
+                        let (nx, ny) = move_desktop_box((x, y), grip, (b.w, b.h), work, step, b.collapsed);
+                        if (b.x, b.y) != (nx, ny) {
+                            (b.x, b.y) = (nx, ny);
+                            self.dirty |= topic::DESKTOP;
+                        }
+                    }
+                }
+                Grab::DeskResize { win, box_id, start, orig } if *win == h => {
+                    let (box_id, start, orig) = (*box_id, *start, *orig);
+                    let work = self.desks[dn].work_rect(&self.st);
+                    let step = self.st.cfg.desktop.snap;
+                    if let Some(b) = self.st.cfg.desktop.boxes.iter_mut().find(|b| b.id == box_id) {
+                        let (nw, nh) = resize_desktop_box((b.x, b.y), orig, start, (x, y), work, step);
+                        if (b.w, b.h) != (nw, nh) {
+                            (b.w, b.h) = (nw, nh);
+                            self.dirty |= topic::DESKTOP;
+                        }
+                    }
+                }
+                _ => {}
             }
             return;
         }
@@ -327,7 +383,7 @@ impl App {
                 }
             }
             Grab::Island(i, grip) => self.drag_island(n, *i, at - grip),
-            Grab::Window | Grab::Beside | Grab::DeskPress { .. } => {}
+            Grab::Window | Grab::Beside | Grab::DeskPress { .. } | Grab::DeskMove { .. } | Grab::DeskResize { .. } => {}
             Grab::Tray => self.drag_tray(),
             Grab::Sheet(from, was) => {
                 let by = (was.0 + x - from.0, was.1 + y - from.1);
@@ -678,12 +734,29 @@ impl App {
             let (x, y) = self.desks[dn].desktop_point(sx, sy);
             self.desk_point(dn, Some((x, y)));
             if button == Button::Left {
-                if let Some((box_id, Some(place))) = self.desks[dn].hit(x, y) {
-                    if let Some((spot, _)) = self.desks[dn].spot(box_id, place).map(|(s, r)| (s.clone(), r)) {
-                        let _ = self.desks[dn].with(&self.st, self.motion, box_id, |cx, s| s.page.press(cx, place, Some((x - s.rect.x, y - s.rect.y))));
-                        win::capture(Some(h));
-                        self.grab = Grab::DeskPress { win: h, box_id, place, label: spot.label, button };
+                match self.desks[dn].hit_zone(&self.st, x, y) {
+                    Some((box_id, crate::desktop::DeskZone::ResizeSe)) if !self.st.cfg.desktop.locked => {
+                        if let Some(b) = self.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id && !b.collapsed) {
+                            win::capture(Some(h));
+                            win::set_cursor(win::Cursor::ResizeSe);
+                            self.grab = Grab::DeskResize { win: h, box_id, start: (x, y), orig: (b.w, b.h) };
+                        }
                     }
+                    Some((box_id, crate::desktop::DeskZone::Header)) if !self.st.cfg.desktop.locked => {
+                        if let (Some(b), Some(r)) = (self.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id), self.desks[dn].box_rect(box_id)) {
+                            win::capture(Some(h));
+                            win::set_cursor(win::Cursor::Move);
+                            self.grab = Grab::DeskMove { win: h, box_id, grip: (x - r.x, y - r.y), orig: (b.x, b.y) };
+                        }
+                    }
+                    Some((box_id, crate::desktop::DeskZone::Spot(place))) => {
+                        if let Some((spot, _)) = self.desks[dn].spot(box_id, place).map(|(s, r)| (s.clone(), r)) {
+                            let _ = self.desks[dn].with(&self.st, self.motion, box_id, |cx, s| s.page.press(cx, place, Some((x - s.rect.x, y - s.rect.y))));
+                            win::capture(Some(h));
+                            self.grab = Grab::DeskPress { win: h, box_id, place, label: spot.label, button };
+                        }
+                    }
+                    _ => {}
                 }
             }
             return;
@@ -847,15 +920,36 @@ impl App {
             let monitor = self.desks[dn].m.id;
             let grab = std::mem::replace(&mut self.grab, Grab::None);
             win::capture(None);
-            if let Grab::DeskPress { win, box_id, place, label, button: b } = grab {
-                let _ = self.desks[dn].with(&self.st, self.motion, box_id, |cx, s| s.page.press(cx, place, None));
-                if win == h && b == button && self.desks[dn].hit(x, y) == Some((box_id, Some(place))) {
-                    if let Some((spot, from)) = self.desks[dn].spot(box_id, place).map(|(s, r)| (s.clone(), r)) {
-                        if spot.label == label {
-                            self.act(spot.act, At { monitor, slot: Slot::Pop, from, x, y });
+            match grab {
+                Grab::DeskPress { win, box_id, place, label, button: b } => {
+                    let _ = self.desks[dn].with(&self.st, self.motion, box_id, |cx, s| s.page.press(cx, place, None));
+                    if win == h && b == button && self.desks[dn].hit(x, y) == Some((box_id, Some(place))) {
+                        if let Some((spot, from)) = self.desks[dn].spot(box_id, place).map(|(s, r)| (s.clone(), r)) {
+                            if spot.label == label {
+                                self.act(spot.act, At { monitor, slot: Slot::Pop, from, x, y });
+                            }
                         }
                     }
                 }
+                Grab::DeskMove { box_id, orig, .. } => {
+                    win::set_cursor(win::Cursor::Arrow);
+                    self.st.cfg.desktop.repair();
+                    if self.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id).is_some_and(|b| (b.x, b.y) != orig) {
+                        self.unsaved.config = true;
+                        self.after(Tick::Save, 400);
+                        self.dirty |= topic::DESKTOP;
+                    }
+                }
+                Grab::DeskResize { box_id, orig, .. } => {
+                    win::set_cursor(win::Cursor::Arrow);
+                    self.st.cfg.desktop.repair();
+                    if self.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id).is_some_and(|b| (b.w, b.h) != orig) {
+                        self.unsaved.config = true;
+                        self.after(Tick::Save, 400);
+                        self.dirty |= topic::DESKTOP;
+                    }
+                }
+                _ => {}
             }
             if let Some(dn) = self.desks.iter().position(|d| d.m.id == monitor) {
                 self.desk_point(dn, Some((x, y)));
@@ -983,6 +1077,24 @@ impl App {
             Grab::DeskPress { win, box_id, place, .. } => {
                 if let Some(dn) = self.desk_index(win) {
                     let _ = self.desks[dn].with(&self.st, self.motion, box_id, |cx, s| s.page.press(cx, place, None));
+                }
+            }
+            Grab::DeskMove { box_id, orig, .. } => {
+                win::set_cursor(win::Cursor::Arrow);
+                self.st.cfg.desktop.repair();
+                if self.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id).is_some_and(|b| (b.x, b.y) != orig) {
+                    self.unsaved.config = true;
+                    self.after(Tick::Save, 400);
+                    self.dirty |= topic::DESKTOP;
+                }
+            }
+            Grab::DeskResize { box_id, orig, .. } => {
+                win::set_cursor(win::Cursor::Arrow);
+                self.st.cfg.desktop.repair();
+                if self.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id).is_some_and(|b| (b.w, b.h) != orig) {
+                    self.unsaved.config = true;
+                    self.after(Tick::Save, 400);
+                    self.dirty |= topic::DESKTOP;
                 }
             }
             Grab::Text(..) | Grab::Sheet(..) | Grab::Scroll(..) | Grab::Rim(..) | Grab::Beside => {}
@@ -2757,4 +2869,41 @@ mod tests {
         assert_eq!(switcher_layout_target(999, 100, true), 100, "game/fullscreen Alt+Tab uses underlying window when Smooth holds focus");
         assert_eq!(switcher_layout_target(999, 0, true), 999);
     }
+
+    #[test]
+    fn desktop_box_move_and_resize_snap_and_clamp_inside_work_rect() {
+        let work = rect(0.0, 48.0, 1920.0, 1032.0);
+        let pos = move_desktop_box((125.0, 118.0), (20.0, 10.0), (300.0, 260.0), work, 12.0, false);
+        assert_eq!(pos, (108.0, 108.0), "snaps to 12 DIP grid");
+
+        let clamped = move_desktop_box((-40.0, 12.0), (0.0, 0.0), (300.0, 260.0), work, 12.0, false);
+        assert_eq!(clamped, (0.0, 48.0), "clamps inside top-left of work rect");
+
+        let collapsed = move_desktop_box((1800.0, 1200.0), (0.0, 0.0), (300.0, 260.0), work, 12.0, true);
+        assert_eq!(collapsed, (1620.0, 1080.0 - smooth_core::desktop::HEADER_H), "collapsed box clamps with header height");
+
+        let resized = resize_desktop_box((100.0, 100.0), (300.0, 260.0), (400.0, 360.0), (435.0, 385.0), work, 12.0);
+        assert_eq!(resized, (336.0, 288.0), "resize snaps to 12 DIP grid");
+
+        let tiny = resize_desktop_box((100.0, 100.0), (300.0, 260.0), (400.0, 360.0), (100.0, 100.0), work, 12.0);
+        assert_eq!(tiny, (smooth_core::desktop::MIN_W, smooth_core::desktop::MIN_H), "resize respects minimum bounds");
+
+        let max_edge = resize_desktop_box((1600.0, 900.0), (300.0, 160.0), (1900.0, 1060.0), (2400.0, 1500.0), work, 12.0);
+        assert_eq!(max_edge, (320.0, 180.0), "resize clamps to work right/bottom without drifting origin");
+    }
+}
+
+fn move_desktop_box(cursor: (f32, f32), grip: (f32, f32), size: (f32, f32), work: Rect, step: f32, collapsed: bool) -> (f32, f32) {
+    let nx = smooth_core::desktop::snap(cursor.0 - grip.0, step);
+    let ny = smooth_core::desktop::snap(cursor.1 - grip.1, step);
+    let r = smooth_core::desktop::clamp_box(rect(nx, ny, size.0, size.1), work, collapsed);
+    (r.x, r.y)
+}
+
+fn resize_desktop_box(pos: (f32, f32), orig_size: (f32, f32), start: (f32, f32), cursor: (f32, f32), work: Rect, step: f32) -> (f32, f32) {
+    let max_w = (work.right() - pos.0).max(smooth_core::desktop::MIN_W);
+    let max_h = (work.bottom() - pos.1).max(smooth_core::desktop::MIN_H);
+    let nw = smooth_core::desktop::snap((orig_size.0 + cursor.0 - start.0).max(smooth_core::desktop::MIN_W), step).clamp(smooth_core::desktop::MIN_W, max_w);
+    let nh = smooth_core::desktop::snap((orig_size.1 + cursor.1 - start.1).max(smooth_core::desktop::MIN_H), step).clamp(smooth_core::desktop::MIN_H, max_h);
+    (nw.round(), nh.round())
 }

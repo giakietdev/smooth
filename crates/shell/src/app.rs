@@ -809,12 +809,16 @@ impl App {
     fn refresh(&mut self, dirty: u32) {
         let mut failed = false;
         let mut whole = dirty == topic::ALL;
+        let active_box = match &self.grab {
+            crate::input::Grab::DeskMove { box_id, .. } | crate::input::Grab::DeskResize { box_id, .. } => Some(*box_id),
+            _ => None,
+        };
         let mut desk_shown = false;
         for s in &mut self.screens {
             failed |= s.refresh(&self.st, self.motion, &self.shown, dirty).is_err();
         }
         for d in &mut self.desks {
-            match d.refresh(&self.st, self.motion, if whole { topic::ALL } else { dirty }) {
+            match d.refresh(&self.st, self.motion, if whole { topic::ALL } else { dirty }, active_box) {
                 Ok(became) => desk_shown |= became,
                 Err(_) => failed = true,
             }
@@ -830,7 +834,7 @@ impl App {
                 failed |= s.refresh(&self.st, self.motion, &self.shown, topic::ALL).is_err();
             }
             for d in &mut self.desks {
-                match d.refresh(&self.st, self.motion, topic::ALL) {
+                match d.refresh(&self.st, self.motion, topic::ALL, active_box) {
                     Ok(became) => desk_shown |= became,
                     Err(_) => failed = true,
                 }

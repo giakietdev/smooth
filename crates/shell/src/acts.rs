@@ -86,6 +86,7 @@ fn brings_nothing(a: &Act) -> bool {
             | Act::DesktopCreate
             | Act::DesktopToggleHidden
             | Act::DesktopToggleCollapse(_)
+            | Act::DesktopToggleLock
             | Act::DesktopDelete(_)
     )
 }
@@ -835,6 +836,9 @@ impl App {
                         b.collapsed ^= true;
                     }
                 });
+            }
+            Act::DesktopToggleLock => {
+                self.set(|c| c.desktop.locked ^= true);
             }
             Act::DesktopDelete(id) => {
                 self.set(|c| {

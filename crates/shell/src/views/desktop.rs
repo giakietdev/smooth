@@ -36,6 +36,11 @@ pub fn draw_box(ui: &mut Ui, id: u32) {
     let col_r = controls.cut_right(28.0).center(26.0, 26.0);
     let (gl, tip) = if b.collapsed { (g::DOWN, desk_text("Expand", "Mở rộng")) } else { (g::UP, desk_text("Collapse", "Thu gọn")) };
     ui.icon_button(col_r, gl, tip, Act::DesktopToggleCollapse(id));
+    if ui.st.cfg.desktop.locked {
+        let lock_r = controls.cut_right(24.0).center(22.0, 22.0);
+        ui.p.icon(g::LOCK, lock_r, 12.0, ui.c.dim);
+        ui.spot(lock_r, desk_text("Unlock box positions", "Mở khóa vị trí khung"), lock_r.h / 2.0, Act::DesktopToggleLock).tip = Some(desk_text("Unlock box positions", "Mở khóa vị trí khung").into());
+    }
 
     controls.cut_left(8.0);
     controls.cut_right(4.0);
@@ -47,6 +52,12 @@ pub fn draw_box(ui: &mut Ui, id: u32) {
     }
 
     ui.p.fill(rect(a.x + 12.0, head.bottom() - 1.0, (a.w - 24.0).max(0.0), 1.0), 0.5, ui.c.line);
+    if !ui.st.cfg.desktop.locked {
+        let full = ui.p.area();
+        for (dx, dy) in [(5.0, 5.0), (9.0, 5.0), (5.0, 9.0)] {
+            ui.p.circle(full.right() - dx, full.bottom() - dy, 1.2, ui.c.faint);
+        }
+    }
     let body = a.inset(BODY_PAD, BODY_PAD);
     if b.items.is_empty() {
         ui.center(desk_text("No items yet", "Chưa có mục nào"), body, 12.5, 400, ui.c.dim);

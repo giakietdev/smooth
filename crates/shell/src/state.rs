@@ -409,6 +409,7 @@ pub enum Act {
     DesktopCreate,
     DesktopToggleHidden,
     DesktopToggleCollapse(u32),
+    DesktopToggleLock,
     DesktopDelete(u32),
     DesktopOpenItem(u32, usize),
 }
