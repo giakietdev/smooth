@@ -895,7 +895,8 @@ pub fn desktop_shown(q: Rect) -> bool {
 pub enum DeskZOrder {
     /// Insert immediately after `w` (below the lowest normal window, i.e. directly above `desktop_host`).
     Above(isize),
-    /// `desktop_host` is at the top of the non-topmost band (e.g. during `Win + D`); place at `HWND_NOTOPMOST`.
+    /// `desktop_host` is at the top of the non-topmost band (e.g. during `Win + D`); place at `HWND_TOP`
+    /// (top of the non-topmost band, strictly below `WS_EX_TOPMOST` windows).
     TopOfNormal,
     /// Desktop host could not be located; keep at `HWND_BOTTOM`.
     Bottom,
@@ -938,8 +939,16 @@ pub fn desktop_host() -> isize {
     }
 }
 
-/// Walk upward (`GW_HWNDPREV`, up to 256 steps) from `desktop_host()` to compute where desktop-layer
-/// windows should sit in Z-order, skipping hidden/cloaked windows, `skip` handles, and our own process.
+/// Window classes belonging to the Windows desktop/taskbar shell that should not serve as a normal-app
+/// Z-order ceiling above `desktop_host()`.
+fn is_desktop_chrome_class(class: &str) -> bool {
+    matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+}
+
+/// Walk upward (`GW_HWNDPREV`, up to 4096 steps) from `desktop_host()` to compute where desktop-layer
+/// windows should sit in Z-order, skipping hidden/cloaked windows, shell chrome classes, `skip` handles,
+/// and our own process. Windows 11 routinely keeps 300+ hidden/cloaked top-level windows between
+/// `Progman` and the lowest visible user app, so a tight cap (e.g. 256) falsely yields `TopOfNormal`.
 pub fn desktop_zorder_anchor(skip: &[isize]) -> DeskZOrder {
     let host = desktop_host();
     if host == 0 {
@@ -950,7 +959,7 @@ pub fn desktop_zorder_anchor(skip: &[isize]) -> DeskZOrder {
         let mut cur = hwnd(host);
         let mut seen = HashSet::new();
         seen.insert(host);
-        for _ in 0..256 {
+        for _ in 0..4096 {
             let Ok(w) = GetWindow(cur, GW_HWNDPREV) else { break };
             let wid = id(w);
             if w.is_invalid() || !seen.insert(wid) {
@@ -960,7 +969,7 @@ pub fn desktop_zorder_anchor(skip: &[isize]) -> DeskZOrder {
             if skip.contains(&wid) || pid(w) == me || !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool() || cloaked(w) {
                 continue;
             }
-            if matches!(class(w).as_str(), "Progman" | "WorkerW") {
+            if is_desktop_chrome_class(&class(w)) {
                 continue;
             }
             let topmost = WINDOW_EX_STYLE(GetWindowLongW(w, GWL_EXSTYLE) as u32).contains(WS_EX_TOPMOST);
@@ -1870,5 +1879,14 @@ mod tests {
         assert_eq!(plan_desktop_zorder(true, Some((0, false))), DeskZOrder::TopOfNormal);
         assert_eq!(plan_desktop_zorder(true, Some((5678, true))), DeskZOrder::TopOfNormal);
         assert_eq!(plan_desktop_zorder(true, None), DeskZOrder::TopOfNormal);
+    }
+    #[test]
+    fn desktop_chrome_classes_exclude_taskbars_and_shell_hosts() {
+        for cls in ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+            assert!(is_desktop_chrome_class(cls), "{cls} must be skipped as shell chrome");
+        }
+        for cls in ["Chrome_WidgetWin_1", "Notepad", "CabinetWClass"] {
+            assert!(!is_desktop_chrome_class(cls), "{cls} is a normal app class");
+        }
     }
 }

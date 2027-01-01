@@ -628,11 +628,14 @@ pub fn desktop_pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
 }
 /// Reposition desktop-layer `input` and `show` windows according to `anchor` while briefly permitting
 /// Z-order changes through the `WM_WINDOWPOSCHANGING` guard.
+/// Note: `HWND_TOP` on a non-topmost window raises it to the top of the non-topmost band (above
+/// `Progman` during `Win + D`, still below all `WS_EX_TOPMOST` windows) without ever adding
+/// `WS_EX_TOPMOST`. (`HWND_NOTOPMOST` is a Win32 no-op on windows that are already non-topmost.)
 pub fn place_desktop_zorder(show: isize, input: isize, anchor: smooth_platform::wins::DeskZOrder) {
     let prev = ALLOW_DESK_ZORDER.replace(true);
     let after = match anchor {
         smooth_platform::wins::DeskZOrder::Above(w) => hwnd(w),
-        smooth_platform::wins::DeskZOrder::TopOfNormal => HWND_NOTOPMOST,
+        smooth_platform::wins::DeskZOrder::TopOfNormal => HWND_TOP,
         smooth_platform::wins::DeskZOrder::Bottom => HWND_BOTTOM,
     };
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
@@ -915,6 +918,59 @@ mod tests {
             assert_eq!(proc(w, WM_MOUSEACTIVATE, WPARAM(0), LPARAM(0)).0, MA_NOACTIVATE as isize);
             let _ = RemovePropW(w, DESK_PROP);
             let _ = DestroyWindow(w);
+        }
+    }
+    #[test]
+    fn place_desktop_zorder_top_of_normal_raises_above_host_without_topmost() {
+        unsafe {
+            let make = || {
+                let w = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), None, WS_POPUP, -32000, -32000, 10, 10, None, None, None, None).unwrap();
+                let _ = ShowWindow(w, SW_SHOWNOACTIVATE);
+                w
+            };
+            let is_above = |upper: HWND, lower: HWND| {
+                let mut cur = upper;
+                for _ in 0..4096 {
+                    let Ok(next) = GetWindow(cur, GW_HWNDNEXT) else { return false };
+                    if next == lower {
+                        return true;
+                    }
+                    if next.is_invalid() {
+                        return false;
+                    }
+                    cur = next;
+                }
+                false
+            };
+            let is_topmost = |w: HWND| GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+
+            let host = make();
+            let show = make();
+            let input = make();
+            let normal = make();
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+
+            // Simulate Win+D: host rises to top of non-topmost band above show/input.
+            let _ = SetWindowPos(host, Some(HWND_TOP), 0, 0, 0, 0, flags);
+            assert!(is_above(host, input), "precondition: host sits above desktop input");
+
+            // TopOfNormal must raise input > show > host using HWND_TOP without gaining WS_EX_TOPMOST.
+            place_desktop_zorder(id(show), id(input), smooth_platform::wins::DeskZOrder::TopOfNormal);
+            assert!(is_above(input, show), "input must stay above show");
+            assert!(is_above(show, host), "show must rise above raised desktop host on Win+D");
+            assert!(!is_topmost(input) && !is_topmost(show), "desktop pair must remain non-topmost");
+
+            // Normal state: Above(normal) places normal > input > show > host.
+            let _ = SetWindowPos(normal, Some(HWND_TOP), 0, 0, 0, 0, flags);
+            place_desktop_zorder(id(show), id(input), smooth_platform::wins::DeskZOrder::Above(id(normal)));
+            assert!(is_above(normal, input), "normal app must stay above desktop input");
+            assert!(is_above(input, show), "input must stay above show");
+            assert!(is_above(show, host), "show must remain above desktop host");
+            assert!(!is_topmost(input) && !is_topmost(show), "desktop pair must remain non-topmost");
+
+            for w in [normal, input, show, host] {
+                let _ = DestroyWindow(w);
+            }
         }
     }
     #[test]
