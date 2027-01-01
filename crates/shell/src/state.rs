@@ -129,6 +129,10 @@ pub enum Menu {
     /// One from the list of those that take the most, and the question before it is ended. The list may look different by then.
     Program(os::stats::Process),
     End(os::stats::Process),
+    /// Right-click menu on a Desktop Glass Folder header.
+    DesktopBox(u32),
+    /// Right-click menu on an item inside a Desktop Glass Folder.
+    DesktopItem(u32, usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +140,8 @@ pub enum Page {
     General,
     Look,
     Bar,
+    /// Desktop glass folders on the wallpaper layer.
+    Desktop,
     /// What the islands are and show.
     Islands,
     /// Their icons on the bar, their windows and the switching between them.
@@ -151,8 +157,23 @@ pub enum Page {
     About,
 }
 impl Page {
-    pub const ALL: [Page; 14] =
-        [Page::General, Page::Look, Page::Bar, Page::Islands, Page::Apps, Page::Home, Page::Quick, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 15] = [
+        Page::General,
+        Page::Look,
+        Page::Bar,
+        Page::Desktop,
+        Page::Islands,
+        Page::Apps,
+        Page::Home,
+        Page::Quick,
+        Page::Search,
+        Page::Alerts,
+        Page::Keys,
+        Page::Ai,
+        Page::Feeds,
+        Page::Privacy,
+        Page::About,
+    ];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -421,6 +442,8 @@ pub enum Act {
     DesktopOpenPicker(u32),
     DesktopOpenRename(u32),
     DesktopToggleApp(u32, String),
+    DesktopRemoveItem(u32, usize),
+    DesktopMoveToMonitor(u32, String),
 }
 
 #[derive(Clone, Debug, PartialEq)]

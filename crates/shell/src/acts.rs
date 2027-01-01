@@ -88,6 +88,8 @@ fn brings_nothing(a: &Act) -> bool {
             | Act::DesktopToggleCollapse(_)
             | Act::DesktopToggleLock
             | Act::DesktopDelete(_)
+            | Act::DesktopRemoveItem(..)
+            | Act::DesktopMoveToMonitor(..)
     )
 }
 
@@ -877,6 +879,29 @@ impl App {
                             b.items.remove(pos);
                         } else {
                             smooth_core::desktop::add_app(&mut b.items, &app_id);
+                        }
+                    }
+                });
+            }
+            Act::DesktopRemoveItem(box_id, idx) => {
+                self.set(|c| {
+                    if let Some(b) = c.desktop.boxes.iter_mut().find(|b| b.id == box_id) {
+                        smooth_core::desktop::remove_item(&mut b.items, idx);
+                    }
+                });
+            }
+            Act::DesktopMoveToMonitor(box_id, mon_key) => {
+                let work = self.desks.iter().find(|d| d.key == mon_key).map_or_else(|| rect(0.0, 0.0, 1280.0, 720.0), |d| d.work_rect(&self.st));
+                let pos = smooth_core::desktop::cascade_rect(&self.st.cfg.desktop.boxes, &mon_key, work);
+                self.set(|c| {
+                    if let Some(b) = c.desktop.boxes.iter_mut().find(|b| b.id == box_id) {
+                        let clamped = smooth_core::desktop::clamp_box(rect(pos.x, pos.y, b.w, b.h), work, b.collapsed);
+                        b.monitor = mon_key;
+                        b.x = clamped.x;
+                        b.y = clamped.y;
+                        b.w = clamped.w;
+                        if !b.collapsed {
+                            b.h = clamped.h;
                         }
                     }
                 });

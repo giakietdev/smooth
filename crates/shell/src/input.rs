@@ -809,6 +809,23 @@ impl App {
                     }
                     _ => {}
                 }
+            } else if button == Button::Right {
+                let monitor = self.desks[dn].m.id;
+                let (menu_mon, mx, my) = if self.screen(monitor).is_some() { (monitor, x, y) } else { (self.st.main, 0.0, 0.0) };
+                match self.desks[dn].hit_zone(&self.st, x, y) {
+                    Some((box_id, crate::desktop::DeskZone::Spot(place))) => {
+                        let alt = self.desks[dn].spot(box_id, place).map(|(s, _)| s.alt.clone());
+                        let menu = match alt {
+                            Some(Act::Open(What::Menu(m))) => m,
+                            _ => Menu::DesktopBox(box_id),
+                        };
+                        self.open_menu(What::Menu(menu), menu_mon, mx, my);
+                    }
+                    Some((box_id, crate::desktop::DeskZone::Header | crate::desktop::DeskZone::Body | crate::desktop::DeskZone::ResizeSe)) => {
+                        self.open_menu(What::Menu(Menu::DesktopBox(box_id)), menu_mon, mx, my);
+                    }
+                    None => {}
+                }
             }
             return;
         }

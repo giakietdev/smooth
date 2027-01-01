@@ -26,6 +26,7 @@ fn page(p: Page) -> (char, &'static str) {
         Page::General => (g::SETTINGS, tr("General")),
         Page::Look => (g::BRUSH, tr("Appearance")),
         Page::Bar => (g::BAR, tr("Bar")),
+        Page::Desktop => (g::SCREEN, super::desktop::desk_text("Desktop", "Màn hình nền")),
         Page::Islands => (g::ISLANDS, tr("Islands")),
         Page::Apps => (g::APPS, tr("Apps and windows")),
         Page::Home => (g::HOME, tr("Home panel")),
@@ -380,6 +381,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "bar.locked",
             "bar.scrolling",
         ],
+        Page::Desktop => &["desktop.enabled", "desktop.hidden", "desktop.locked", "desktop.toggle_key", "desktop.snap"],
         Page::Islands => &[
             "bar.order",
             "bar.left",
@@ -510,6 +512,7 @@ fn page_rows(l: &mut List, p: Page) {
         Page::General => general(l),
         Page::Look => look(l),
         Page::Bar => bar(l),
+        Page::Desktop => desktop(l),
         Page::Islands => islands(l),
         Page::Apps => apps(l),
         Page::Home => home(l),
@@ -707,6 +710,83 @@ fn bar(l: &mut List) {
         l.toggle(tr("Floating panels"), tr("Open panels without moving the icons on the bar"), cfg.bar.floating_panels, |c| c.bar.floating_panels ^= true);
     }
     l.pick(tr("Mouse wheel over the bar"), "", picks!(cfg.bar.scrolling, bar.scrolling; tr("Volume") => Scrolling::Volume, tr("Switch desktops") => Scrolling::Desktops));
+}
+
+fn desktop(l: &mut List) {
+    use super::desktop::desk_text;
+    let st = l.ui.st;
+    let cfg = &st.cfg.desktop;
+    l.section(desk_text("Desktop glass boxes", "Khung ứng dụng trên màn hình nền"));
+    l.toggle(
+        desk_text("Show desktop boxes", "Bật khung kính trên màn hình nền"),
+        desk_text("Keep pinned apps and files in glass folders on the desktop", "Gom ứng dụng và tệp trong các khung kính ngay trên màn hình nền"),
+        cfg.enabled,
+        |c| c.desktop.enabled ^= true,
+    );
+    l.toggle(
+        desk_text("Hide all boxes", "Ẩn tạm toàn bộ khung"),
+        desk_text("Keep boxes out of sight without deleting them", "Ẩn khung mà không xóa dữ liệu bên trong"),
+        cfg.hidden,
+        |c| c.desktop.hidden ^= true,
+    );
+    l.toggle(
+        desk_text("Lock box positions", "Khóa vị trí và kích thước khung"),
+        desk_text("Prevent moving or resizing boxes by mistake", "Tránh kéo nhầm hoặc đổi kích thước khung"),
+        cfg.locked,
+        |c| c.desktop.locked ^= true,
+    );
+    l.toggle(
+        desk_text("Snap to 12px grid", "Bắt lưới 12px khi kéo"),
+        desk_text("Align boxes cleanly when moving or resizing", "Căn thẳng hàng theo lưới 12px khi di chuyển hoặc đổi kích thước"),
+        cfg.snap > 1.0,
+        |c| c.desktop.snap = if c.desktop.snap > 1.0 { 0.0 } else { smooth_core::desktop::DEFAULT_SNAP },
+    );
+    l.toggle(
+        desk_text("Win + Shift + D shortcut", "Phím tắt Win + Shift + D"),
+        desk_text("Quickly hide or show all desktop boxes", "Ẩn hoặc hiện nhanh toàn bộ khung trên màn hình nền"),
+        cfg.toggle_key,
+        |c| c.desktop.toggle_key ^= true,
+    );
+    l.button(
+        desk_text("Create a new box", "Tạo khung mới"),
+        desk_text("Adds a glass folder on this screen", "Thêm khung kính mới trên màn hình hiện tại"),
+        desk_text("+ New box", "+ Tạo khung mới"),
+        Act::DesktopCreate,
+    );
+
+    if cfg.boxes.is_empty() {
+        return;
+    }
+    l.section(desk_text("Your boxes", "Danh sách khung"));
+    let here_key = st.display_key(l.ui.ctx.monitor).or_else(|| st.displays.first().map(|d| d.key.as_str())).unwrap_or("").to_owned();
+    let move_label = desk_text("Move to this screen", "Chuyển sang màn hình này");
+    let move_w = l.ui.p.measure(move_label, 13.0, 600) + 28.0;
+    for b in &cfg.boxes {
+        let title = if b.title.trim().is_empty() { desk_text("Desktop", "Màn hình nền").to_owned() } else { b.title.clone() };
+        let mon_name = if let Some(d) = st.displays.iter().find(|d| d.key == b.monitor) {
+            d.name.clone()
+        } else if b.monitor.is_empty() {
+            st.displays.first().map(|d| d.name.clone()).unwrap_or_else(|| desk_text("Main screen", "Màn hình chính").into())
+        } else {
+            desk_text("Disconnected screen", "Màn hình đã rút dây").into()
+        };
+        let count_word = desk_text(if b.items.len() == 1 { "item" } else { "items" }, "mục");
+        let sub = format!("{mon_name} · {} {count_word}", b.items.len());
+        let needs_move = !here_key.is_empty() && b.monitor != here_key;
+        let ctl = 72.0 + if needs_move { move_w + 8.0 } else { 0.0 };
+        let Some(q) = l.row(&title, &sub, ctl) else { continue };
+        let mut right = q.right();
+        let del_r = rect(right - 32.0, q.cy() - 16.0, 32.0, 32.0);
+        l.ui.icon_button(del_r, g::DELETE, desk_text("Delete box", "Xóa khung"), Act::DesktopDelete(b.id)).detail = title.clone();
+        right -= 36.0;
+        let ren_r = rect(right - 32.0, q.cy() - 16.0, 32.0, 32.0);
+        l.ui.icon_button(ren_r, g::EDIT, desk_text("Rename box", "Đổi tên khung"), Act::DesktopOpenRename(b.id)).detail = title.clone();
+        right -= 36.0;
+        if needs_move {
+            let mv_r = rect(right - move_w - 4.0, q.cy() - 16.0, move_w, 32.0);
+            l.ui.button(mv_r, None, move_label, Kind::Normal, Act::DesktopMoveToMonitor(b.id, here_key.clone())).detail = title;
+        }
+    }
 }
 
 fn islands(l: &mut List) {
@@ -1471,13 +1551,6 @@ mod tests {
             "feeds.calendars",
             "ai.sources",
             "ai.accounts",
-            // Milestone A temporary stays entries; Milestone B will move the 5 settings keys to Page::Desktop
-            // and keep only `desktop.boxes` in `stays`.
-            "desktop.enabled",
-            "desktop.hidden",
-            "desktop.locked",
-            "desktop.toggle_key",
-            "desktop.snap",
             "desktop.boxes",
         ];
         let on_pages = reset(Page::About).1;

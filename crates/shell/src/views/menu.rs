@@ -390,6 +390,36 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             v.push(bad(g::DELETE, tr("Delete"), Act::StashDelete(*id)));
             v
         }
+        Menu::DesktopBox(id) => {
+            let Some(b) = st.cfg.desktop.boxes.iter().find(|b| b.id == *id) else { return vec![] };
+            let (col_gl, col_label) = if b.collapsed { (g::DOWN, super::desktop::desk_text("Expand", "Mở rộng")) } else { (g::UP, super::desktop::desk_text("Collapse", "Thu gọn")) };
+            let lock_gl = if st.cfg.desktop.locked { g::CHECK } else { g::LOCK };
+            vec![
+                i(g::ADD, super::desktop::desk_text("Add apps", "Thêm ứng dụng"), Act::DesktopOpenPicker(*id)),
+                i(g::EDIT, super::desktop::desk_text("Rename box", "Đổi tên khung"), Act::DesktopOpenRename(*id)),
+                i(col_gl, col_label, Act::DesktopToggleCollapse(*id)),
+                i(lock_gl, super::desktop::desk_text("Lock box positions", "Khóa vị trí khung"), Act::DesktopToggleLock),
+                None,
+                bad(g::DELETE, super::desktop::desk_text("Delete box", "Xóa khung"), Act::DesktopDelete(*id)),
+            ]
+        }
+        Menu::DesktopItem(box_id, idx) => {
+            let Some(item) = st.cfg.desktop.boxes.iter().find(|b| b.id == *box_id).and_then(|b| b.items.get(*idx)) else { return vec![] };
+            let mut v = vec![i(g::WINDOW, tr("Open"), Act::DesktopOpenItem(*box_id, *idx))];
+            match item {
+                smooth_core::desktop::DesktopItem::Path { path, .. } => {
+                    v.push(i(g::FOLDER, tr("Show in folder"), Act::Reveal(path.clone())));
+                }
+                smooth_core::desktop::DesktopItem::App { id } => {
+                    if let Some((gl, label, act)) = search::place(st, id) {
+                        v.push(i(gl, label, act));
+                    }
+                }
+            }
+            v.push(None);
+            v.push(bad(g::DELETE, super::desktop::desk_text("Remove from box", "Xóa khỏi khung"), Act::DesktopRemoveItem(*box_id, *idx)));
+            v
+        }
     }
 }
 
@@ -538,5 +568,30 @@ mod tests {
         assert_eq!(list(""), (vec!["Like Windows".into()], vec!["Arial".into(), "Consolas".into(), "Georgia".into()]));
         assert_eq!(list("georgia"), (vec!["georgia".into()], vec!["georgia".into(), "Arial".into(), "Consolas".into()]));
         assert_eq!(list("Gone").1.len(), 4, "one that is not there any more can be seen and left");
+    }
+
+    #[test]
+    fn desktop_box_and_item_menus_reflect_state_and_destructive_actions() {
+        let mut st = crate::ui::tests::state();
+        st.cfg.desktop.locked = true;
+        st.cfg.desktop.boxes.push(smooth_core::desktop::DesktopBox {
+            id: 7,
+            title: "Work".into(),
+            collapsed: true,
+            items: vec![smooth_core::desktop::DesktopItem::Path { path: r"C:\Docs\plan.md".into(), label: "plan.md".into() }],
+            ..Default::default()
+        });
+        let box_menu = items(&st, crate::ui::tests::screen(1080.0), &Menu::DesktopBox(7));
+        let box_items: Vec<_> = box_menu.into_iter().flatten().collect();
+        assert_eq!(box_items.len(), 5);
+        assert_eq!(box_items[2].glyph, g::DOWN, "collapsed box offers Expand");
+        assert_eq!(box_items[3].glyph, g::CHECK, "locked state shows checkmark");
+        assert!(box_items[4].bad, "delete box is styled as destructive");
+
+        let item_menu = items(&st, crate::ui::tests::screen(1080.0), &Menu::DesktopItem(7, 0));
+        let item_rows: Vec<_> = item_menu.into_iter().flatten().collect();
+        assert_eq!(item_rows.len(), 3, "path item has Open, Show in folder, Remove");
+        assert_eq!(item_rows[1].glyph, g::FOLDER);
+        assert!(item_rows[2].bad, "remove item is styled as destructive");
     }
 }

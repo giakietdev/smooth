@@ -53,8 +53,6 @@ pub fn draw_box(ui: &mut Ui, id: u32) {
     let head = a.cut_top(HEADER_H);
 
     let mut controls = head.inset(6.0, 0.0);
-    let del_r = controls.cut_right(28.0).center(26.0, 26.0);
-    ui.icon_button(del_r, g::CLOSE, desk_text("Delete box", "Xóa khung"), Act::DesktopDelete(id));
     let col_r = controls.cut_right(28.0).center(26.0, 26.0);
     let (gl, tip) = if b.collapsed { (g::DOWN, desk_text("Expand", "Mở rộng")) } else { (g::UP, desk_text("Collapse", "Thu gọn")) };
     ui.icon_button(col_r, gl, tip, Act::DesktopToggleCollapse(id));
@@ -133,7 +131,9 @@ pub fn body_box(ui: &mut Ui, id: u32) {
         };
         ui.picture(&icon, icon_r);
         ui.center(&name, label_r, 11.5, 400, if dragging == Some((id, idx)) { ui.c.faint } else { ui.c.text });
-        ui.spot(cell.inset(2.0, 2.0), &name, 10.0, Act::DesktopOpenItem(id, idx)).tip = Some(name.clone());
+        let s = ui.spot(cell.inset(2.0, 2.0), &name, 10.0, Act::DesktopOpenItem(id, idx));
+        s.tip = Some(name.clone());
+        s.alt = Act::Open(What::Menu(Menu::DesktopItem(id, idx)));
     }
     if let Some(slot) = drop_vis.filter(|d| d.target_box == id).and_then(|d| d.insert_slot) {
         let (bar_x, bar_y) = if slot < b.items.len() {
