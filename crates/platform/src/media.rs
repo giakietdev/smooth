@@ -291,37 +291,68 @@ fn should_refresh_song(prev: Option<Playback>, cur: Playback, seeking: bool) -> 
     !seeking && cur.position < 3.0 && was.position_at(cur.at) > cur.position + 3.0
 }
 
-/// Bounded event-driven retry tracker for `TryGetMediaPropertiesAsync` when a detected track
+/// Bounded timer-backed retry tracker for `TryGetMediaPropertiesAsync` when a detected track
 /// transition fails transiently or returns the previous track's metadata before the browser updates.
-const REFRESH_ATTEMPTS: u8 = 3;
-const REFRESH_MIN_GAP: Duration = Duration::from_millis(800);
+const REFRESH_DELAYS: [Duration; 3] = [Duration::from_millis(800), Duration::from_millis(1500), Duration::from_millis(2500)];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PendingRefresh {
-    remaining: u8,
-    last_attempt: Option<Instant>,
+    /// Index into `REFRESH_DELAYS` for the next scheduled retry (`None` when idle).
+    next_step: Option<usize>,
+    /// Deadline for waking `rx.recv_timeout` so retries still run when no further SMTC events arrive.
+    next_at: Option<Instant>,
 }
 impl PendingRefresh {
     fn arm(&mut self) {
-        self.remaining = REFRESH_ATTEMPTS;
-        self.last_attempt = None;
+        self.next_step = Some(0);
+        self.next_at = None;
     }
     fn due(&self, now: Instant) -> bool {
-        self.remaining > 0 && self.last_attempt.is_none_or(|t| now.saturating_duration_since(t) >= REFRESH_MIN_GAP)
+        self.next_at.is_some_and(|at| now >= at)
     }
-    fn finish(&mut self, ok: bool, changed_track: bool, now: Instant) {
+    fn wait(&self, now: Instant) -> Option<Duration> {
+        self.next_at.map(|at| at.saturating_duration_since(now))
+    }
+    fn finish(&mut self, ok: bool, changed_track: bool, fresh_cover: bool, missing_title: bool, now: Instant) {
         if ok && changed_track {
-            self.clear();
-        } else if self.remaining > 0 {
-            self.remaining -= 1;
-            self.last_attempt = Some(now);
-        } else if !ok {
-            self.remaining = REFRESH_ATTEMPTS.saturating_sub(1);
-            self.last_attempt = Some(now);
+            if fresh_cover {
+                self.clear();
+            } else {
+                // Title updated before thumbnail finished loading: allow one bounded retry for art.
+                self.next_step = Some(REFRESH_DELAYS.len());
+                self.next_at = Some(now + REFRESH_DELAYS[1]);
+            }
+            return;
+        }
+        match self.next_step {
+            Some(step) if step < REFRESH_DELAYS.len() => {
+                self.next_at = Some(now + REFRESH_DELAYS[step]);
+                self.next_step = Some(step + 1);
+            }
+            Some(_) => self.clear(),
+            None if !ok || missing_title => {
+                // Transient error or empty title on an unsolicited `MediaPropertiesChanged`: retry once.
+                self.next_step = Some(REFRESH_DELAYS.len());
+                self.next_at = Some(now + REFRESH_DELAYS[0]);
+            }
+            None => {}
         }
     }
     fn clear(&mut self) {
         *self = Self::default();
+    }
+}
+
+/// Wait for the next SMTC command, or wake once on a bounded metadata retry deadline.
+/// When `wait` is `None`, blocks indefinitely with 0% idle CPU.
+fn recv_next(rx: &Receiver<Cmd>, wait: Option<Duration>) -> Option<(News, Option<Cmd>)> {
+    match wait {
+        Some(d) => match rx.recv_timeout(d) {
+            Ok(c) => Some(gather(c, rx)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Some((News { song: true, ..Default::default() }, None)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+        },
+        None => rx.recv().ok().map(|c| gather(c, rx)),
     }
 }
 
@@ -494,8 +525,6 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
         let mut watch: Option<Watch> = None;
         let mut picked: Option<Picked> = None;
         let mut song = (String::new(), String::new(), None);
-        // Has a missing title or cover been asked for a second time?
-        let mut again = false;
         let mut prev_playback: Option<Playback> = None;
         let mut pending_refresh = PendingRefresh::default();
         let mut sought_at: Option<Instant> = None;
@@ -601,7 +630,9 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                     song = Default::default();
                     prev_playback = None;
                     pending_refresh.clear();
-                    again = false;
+                    if watch.is_some() {
+                        pending_refresh.arm();
+                    }
                     sought_at = None;
                     news.song = true;
                 }
@@ -633,9 +664,6 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                     }
                     prev_playback = Some(cur);
                 }
-                if !(news.song || again) && (song.0.is_empty() || song.2.is_none()) {
-                    (news.song, again) = (true, true);
-                }
                 if news.song {
                     let now = Instant::now();
                     match answer(s.TryGetMediaPropertiesAsync()) {
@@ -644,15 +672,15 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                             let artist = p.Artist().map(|t| t.to_string()).unwrap_or_default();
                             let new = p.Thumbnail().ok().and_then(|t| cover(&t));
                             let changed_track = !title.is_empty() && (title != song.0 || artist != song.1);
+                            let fresh_cover = new.is_some() && (song.2.is_none() || new.as_ref() != song.2.as_deref());
                             // Keep the same picture object when nothing changed, so nothing is redrawn.
                             let keep = song.0 == title && song.1 == artist && song.2.as_deref() == new.as_ref();
                             if !keep {
-                                again &= song.0 == title && song.1 == artist;
-                                song = (title, artist, new.map(Arc::new));
+                                song = (title.clone(), artist, new.map(Arc::new));
                             }
-                            pending_refresh.finish(true, changed_track, now);
+                            pending_refresh.finish(true, changed_track, fresh_cover, title.is_empty(), now);
                         }
-                        Err(_) => pending_refresh.finish(false, false, now),
+                        Err(_) => pending_refresh.finish(false, false, false, song.0.is_empty(), now),
                     }
                     if let Some((t, _)) = &mut got {
                         t.title = song.0.clone();
@@ -664,7 +692,6 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                 song = Default::default();
                 prev_playback = None;
                 pending_refresh.clear();
-                again = false;
                 sought_at = None;
             }
             let got = got.filter(|(t, _)| !t.title.is_empty());
@@ -674,10 +701,8 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                 last = now.clone();
                 post(now);
             }
-            (news, wish) = match rx.recv() {
-                Ok(c) => gather(c, &rx),
-                Err(_) => break,
-            };
+            let Some(next) = recv_next(&rx, pending_refresh.wait(Instant::now())) else { break };
+            (news, wish) = next;
         }
     });
     tx
@@ -779,36 +804,59 @@ mod tests {
         assert_eq!(resolve_picked(&all_after, &transports_after, &b, "coccoc", Some(2), name_of), Some((0, Some(2))));
     }
     #[test]
-    fn pending_refresh_retries_stale_and_failed_metadata_reads_with_bound() {
+    fn pending_refresh_schedules_bounded_timeouts_and_returns_to_idle() {
         let t0 = Instant::now();
         let mut pending = PendingRefresh::default();
-        // Case 1: Timeline reset detects track B, but first fetch still returns stale track A.
+        assert_eq!(pending.wait(t0), None);
+
+        // Case 1: Timeline reset detects track B, first fetch still returns stale track A.
         pending.arm();
-        pending.finish(true, false, t0);
-        // Too soon (< 800ms): wait for browser to settle.
+        pending.finish(true, false, false, false, t0);
+        // Schedules first timed wake at +800ms, not due at +300ms.
+        assert_eq!(pending.wait(t0 + Duration::from_millis(300)), Some(Duration::from_millis(500)));
         assert!(!pending.due(t0 + Duration::from_millis(300)));
-        // After gap: retries and clears once track B arrives.
-        assert!(pending.due(t0 + Duration::from_secs(1)));
-        pending.finish(true, true, t0 + Duration::from_secs(1));
-        assert!(!pending.due(t0 + Duration::from_secs(5)));
+        assert!(pending.due(t0 + REFRESH_DELAYS[0]));
+        // Second fetch returns track B with fresh cover -> clears back to idle (wait = None).
+        pending.finish(true, true, true, false, t0 + REFRESH_DELAYS[0]);
+        assert_eq!(pending.wait(t0 + Duration::from_secs(1)), None);
 
-        // Case 2: First fetch after track change fails transiently (Err), second succeeds.
+        // Case 2: Title updates before cover loads -> allows exactly one bounded cover retry.
         pending.arm();
-        pending.finish(false, false, t0 + Duration::from_secs(10));
-        assert!(pending.due(t0 + Duration::from_secs(11)));
-        pending.finish(true, true, t0 + Duration::from_secs(11));
-        assert!(!pending.due(t0 + Duration::from_secs(20)));
+        pending.finish(true, true, false, false, t0 + Duration::from_secs(10));
+        assert_eq!(pending.wait(t0 + Duration::from_secs(10)), Some(REFRESH_DELAYS[1]));
+        pending.finish(true, false, false, false, t0 + Duration::from_secs(10) + REFRESH_DELAYS[1]);
+        assert_eq!(pending.wait(t0 + Duration::from_secs(15)), None);
 
-        // Case 3: Genuine replay of the exact same song stops retrying after bounded attempts.
+        // Case 3: Genuine replay of the exact same song exhausts all 3 backoff delays and returns to idle.
         pending.arm();
-        for i in 0..REFRESH_ATTEMPTS {
-            let at = t0 + Duration::from_secs(30 + i as u64);
-            if i > 0 {
-                assert!(pending.due(at));
-            }
-            pending.finish(true, false, at);
+        let mut now = t0 + Duration::from_secs(30);
+        for delay in REFRESH_DELAYS {
+            pending.finish(true, false, false, false, now);
+            assert_eq!(pending.wait(now), Some(delay));
+            now += delay;
+            assert!(pending.due(now));
         }
-        assert!(!pending.due(t0 + Duration::from_secs(100)));
+        // Final retry still sees the same track -> clears completely (0% idle CPU).
+        pending.finish(true, false, false, false, now);
+        assert_eq!(pending.wait(now + Duration::from_secs(1)), None);
+
+        // Case 4: Unsolicited `MediaPropertiesChanged` failure retries once and stops.
+        pending.finish(false, false, false, false, now + Duration::from_secs(5));
+        assert_eq!(pending.wait(now + Duration::from_secs(5)), Some(REFRESH_DELAYS[0]));
+        pending.finish(false, false, false, false, now + Duration::from_secs(5) + REFRESH_DELAYS[0]);
+        assert_eq!(pending.wait(now + Duration::from_secs(10)), None);
+    }
+    #[test]
+    fn recv_next_wakes_on_timeout_for_metadata_retry_and_handles_commands() {
+        let (tx, rx) = channel();
+        // Timeout wakes with `News { song: true }` even when the browser emits no further events.
+        assert_eq!(recv_next(&rx, Some(Duration::from_millis(5))), Some((News { song: true, ..Default::default() }, None)));
+        // Incoming user command still preempts the wait immediately.
+        tx.send(Cmd::Toggle).unwrap();
+        assert_eq!(recv_next(&rx, Some(Duration::from_secs(5))), Some((News::default(), Some(Cmd::Toggle))));
+        // Disconnected sender terminates cleanly.
+        drop(tx);
+        assert_eq!(recv_next(&rx, Some(Duration::from_millis(5))), None);
     }
     #[test]
     fn a_player_is_found_by_its_name_only_if_that_is_its_own() {
