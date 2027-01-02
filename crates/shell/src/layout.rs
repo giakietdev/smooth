@@ -80,6 +80,9 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     }
     let [left, middle, right] = Bar::ZONES.map(|z| items.iter().filter(|i| bar.zone(i.kind) == Some(z)).copied().collect::<Vec<_>>());
     let mut placed = rows([&left, &middle, &right], width, GAP, margin);
+    if !edge.upright() {
+        anchor_middle_for_pill(&mut placed, &left, &middle, &right, bar::pill_rest_width(st, sh, *ctx), width, margin);
+    }
     if let Some((i, s)) = grown {
         // A panel stays over its island. At an end of the bar it opens towards the middle, and next to the pill away from that.
         let hold = match bar.zone(i) {
@@ -229,17 +232,51 @@ pub fn above(st: &State, ctx: Ctx, from: Rect, s: (f32, f32), gap: f32) -> Rect 
     let off = from.far().max(st.cfg.bar.distance + bar::PILL_H - 3.0) + gap;
     within(ctx, edge.place(screen, Seat { at: from.middle() - len / 2.0, len, off, deep }))
 }
-/// Where a notification card floats when `alerts.card == Corner::Off` on a horizontal bar:
-/// centred above (or below a top bar) the pill so incoming alerts never push neighbouring islands.
-pub fn note_above_pill(st: &State, ctx: Ctx, pill: Option<Rect>, size: (f32, f32), bar_shown: bool) -> Rect {
-    let gap = if st.cfg.bar.magnify { 14.0 } else { 10.0 };
-    if let Some(p) = pill.filter(|_| bar_shown) {
-        return above(st, ctx, p, size, gap);
+/// Keep `Island::Apps` anchored at its resting position when a horizontal pill in the same middle
+/// zone appears or expands (music, notifications, timer, agents, screenshot, etc.).
+/// Neighbours on the other side of the pill absorb the width delta, clamped inside safe zone bounds.
+fn anchor_middle_for_pill(placed: &mut [Placed<Island>], left: &[Item<Island>], middle: &[Item<Island>], right: &[Item<Island>], pill_rest_w: f32, width: f32, margin: f32) {
+    if !middle.iter().any(|i| i.kind == Island::Apps) || !middle.iter().any(|i| i.kind == Island::Pill) {
+        return;
     }
-    let (edge, screen) = (st.cfg.bar.edge, (ctx.w, ctx.h));
-    let (len, deep) = edge.turn(size);
-    let off = if bar_shown { strip(st) + gap } else { st.cfg.bar.distance.max(MARGIN) };
-    within(ctx, edge.place(screen, Seat { at: alone(st, ctx, len), len, off, deep }))
+    let Some(apps_now) = placed.iter().find(|p| p.kind == Island::Apps).map(|p| p.x) else {
+        return;
+    };
+    let middle_rest: Vec<Item<Island>> = middle
+        .iter()
+        .copied()
+        .filter_map(|mut item| {
+            if item.kind == Island::Pill {
+                (pill_rest_w > 0.0).then(|| {
+                    item.w = pill_rest_w;
+                    item
+                })
+            } else {
+                Some(item)
+            }
+        })
+        .collect();
+    let rest_placed = rows([left, &middle_rest, right], width, GAP, margin);
+    let Some(apps_rest) = rest_placed.iter().find(|p| p.kind == Island::Apps).map(|p| p.x) else {
+        return;
+    };
+    let want_dx = apps_rest - apps_now;
+    if want_dx == 0.0 {
+        return;
+    }
+    let mid_start = left.len();
+    let mid_end = mid_start + middle.len();
+    let (Some(first), Some(last)) = (placed.get(mid_start), placed.get(mid_end.saturating_sub(1))) else {
+        return;
+    };
+    let left_bound = if mid_start > 0 { placed[mid_start - 1].x + placed[mid_start - 1].w + GAP } else { margin };
+    let right_bound = if mid_end < placed.len() { placed[mid_end].x - GAP } else { width - margin };
+    let min_dx = (left_bound - first.x).min(0.0);
+    let max_dx = (right_bound - (last.x + last.w)).max(0.0);
+    let dx = want_dx.clamp(min_dx, max_dx);
+    for p in &mut placed[mid_start..mid_end] {
+        p.x += dx;
+    }
 }
 /// A menu at a point: beside the pointer, where one reads on, or next to the bar, never off the screen.
 pub fn at(st: &State, ctx: Ctx, x: f32, y: f32, s: (f32, f32)) -> Rect {
@@ -799,51 +836,73 @@ mod tests {
         }
     }
     #[test]
-    fn horizontal_toast_floats_above_pill_without_shifting_apps() {
+    fn pill_media_and_toast_keep_apps_anchored_in_middle_zone() {
         use std::time::{Duration, Instant};
         let sh = shared();
-        for edge in [Edge::Bottom, Edge::Top] {
-            let (mut ctx, mut st) = screen(1920.0, 1080.0);
-            st.cfg.bar.edge = edge;
-            st.cfg.bar.order = vec![Island::Status, Island::Pill, Island::Apps];
-            st.tasks = (0..4).map(|i| smooth_core::tasks::Task { id: format!("app-{i}"), windows: vec![i as isize + 1], pinned: true }).collect();
-            let before = islands(&st, &sh, &mut ctx, None);
-            let apps_before = before.iter().find(|(i, _)| *i == Island::Apps).unwrap().1;
+        for at_rest in [AtRest::Nothing, AtRest::Dot, AtRest::Date] {
+            for order in [vec![Island::Status, Island::Pill, Island::Apps], vec![Island::Apps, Island::Pill, Island::Status]] {
+                let (mut ctx, mut st) = screen(1920.0, 1080.0);
+                st.cfg.pill.at_rest = at_rest;
+                st.cfg.bar.order = order.clone();
+                st.tasks = (0..6).map(|i| smooth_core::tasks::Task { id: format!("app-{i}"), windows: vec![i as isize + 1], pinned: true }).collect();
 
-            let note = smooth_platform::notify::Note {
-                id: 99,
-                app: "Chat".into(),
-                aumid: String::new(),
-                title: "A very long notification title that used to push the bar sideways".into(),
-                body: "Detailed body text".into(),
-                at: 0,
-                face: None,
-                click: None,
-                source: None,
-                tray: None,
-                asks: false,
-            };
-            st.toast = Some(crate::state::Toast { note, until: Instant::now() + Duration::from_secs(60), to: crate::state::To::Sender });
-            assert!(st.has_note(ctx.monitor));
+                let rest = islands(&st, &sh, &mut ctx, None);
+                let apps_rest = rest.iter().find(|(i, _)| *i == Island::Apps).unwrap().1;
 
-            let after = islands(&st, &sh, &mut ctx, None);
-            let apps_after = after.iter().find(|(i, _)| *i == Island::Apps).unwrap().1;
-            let pill_after = after.iter().find(|(i, _)| *i == Island::Pill).unwrap().1;
-            assert_eq!(apps_before, apps_after, "incoming toast must not shift Apps on {edge:?}");
+                // Starting music grows or spawns the pill: Apps must not shift by even 1px.
+                st.track = Some(crate::state::tests::track("browser", true));
+                let media = islands(&st, &sh, &mut ctx, None);
+                let apps_media = media.iter().find(|(i, _)| *i == Island::Apps).unwrap().1;
+                assert_eq!(apps_rest, apps_media, "media shifted Apps for {at_rest:?} / {order:?}");
+                for pair in media.windows(2) {
+                    assert!(apart(pair[0].1, pair[1].1), "overlap in media layout: {pair:?}");
+                    assert!(on_screen(ctx, pair[0].1) && on_screen(ctx, pair[1].1));
+                }
 
-            let card = note_above_pill(&st, ctx, Some(pill_after), (360.0, 88.0), true);
-            assert!(on_screen(ctx, card), "{edge:?} card off-screen: {card:?}");
-            assert!(apart(card, pill_after), "{edge:?} card overlaps pill: {card:?} vs {pill_after:?}");
-            assert!(apart(card, apps_after), "{edge:?} card overlaps apps: {card:?} vs {apps_after:?}");
-            if edge == Edge::Bottom {
-                assert!(card.bottom() < pill_after.y, "bottom bar card should float above pill");
-            } else {
-                assert!(card.y > pill_after.bottom(), "top bar card should float below pill");
+                // Incoming long notification renders inside the pill (62px) and still keeps Apps pinned.
+                let note = smooth_platform::notify::Note {
+                    id: 99,
+                    app: "Chat".into(),
+                    aumid: String::new(),
+                    title: "A very long notification title that used to push the bar sideways".into(),
+                    body: "Detailed body text that widens the pill cleanly".into(),
+                    at: 0,
+                    face: None,
+                    click: None,
+                    source: None,
+                    tray: None,
+                    asks: false,
+                };
+                st.toast = Some(crate::state::Toast { note, until: Instant::now() + Duration::from_secs(60), to: crate::state::To::Sender });
+                assert_eq!(st.pill(ctx.monitor), Pill::Toast);
+                let toast = islands(&st, &sh, &mut ctx, None);
+                let apps_toast = toast.iter().find(|(i, _)| *i == Island::Apps).unwrap().1;
+                let pill_toast = toast.iter().find(|(i, _)| *i == Island::Pill).unwrap().1;
+                assert_eq!(apps_rest, apps_toast, "in-pill toast shifted Apps for {at_rest:?} / {order:?}");
+                assert_eq!(pill_toast.h, 62.0, "horizontal toast stays inside the 62px pill");
+                for pair in toast.windows(2) {
+                    assert!(apart(pair[0].1, pair[1].1), "overlap in toast layout: {pair:?}");
+                    assert!(on_screen(ctx, pair[0].1) && on_screen(ctx, pair[1].1));
+                }
             }
-
-            // Also works cleanly when bar/pill is hidden (auto-hide or AtRest::Nothing).
-            let hidden = note_above_pill(&st, ctx, None, (360.0, 88.0), false);
-            assert!(on_screen(ctx, hidden), "{edge:?} hidden-bar card off-screen: {hidden:?}");
+        }
+    }
+    #[test]
+    fn pill_anchor_clamps_safely_against_left_zone_and_screen_edge() {
+        let sh = shared();
+        let (mut ctx, mut st) = screen(1280.0, 720.0);
+        st.cfg.pill.at_rest = AtRest::Nothing;
+        st.cfg.bar.order = vec![Island::Cpu, Island::Pill, Island::Apps];
+        st.cfg.bar.left = vec![Island::Status];
+        st.cfg.bar.right = vec![Island::Memory];
+        st.tasks = (0..6).map(|i| smooth_core::tasks::Task { id: format!("app-{i}"), windows: vec![i as isize + 1], pinned: true }).collect();
+        st.track = Some(crate::state::tests::track("browser", true));
+        let row = islands(&st, &sh, &mut ctx, None);
+        for (_, r) in &row {
+            assert!(on_screen(ctx, *r), "island pushed off-screen: {r:?}");
+        }
+        for pair in row.windows(2) {
+            assert!(apart(pair[0].1, pair[1].1), "islands overlapped after clamping: {pair:?}");
         }
     }
 }

@@ -603,6 +603,7 @@ impl Overlay {
         let sh = self.gfx.shared.clone();
         let mine = |p: &Option<Panel>| p.clone().filter(|p| p.monitor == self.m.id);
         let (panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.picker).or_else(|| mine(&shown.tip)));
+        let card = self.card(st).map(|c| Panel { what: What::Note, monitor: self.m.id, from: layout::corner(st, self.ctx, c, views::size(st, &sh, self.ctx, &What::Note)) });
         // On a screen where its island is left out, a panel floats.
         let owner = |w: &What| grows_from(st, w).filter(|o| st.islands_on(self.m.id).any(|i| i == *o));
         let grown = panel.as_ref().and_then(|p| Some((owner(&p.what)?, views::size(st, &sh, self.ctx, &p.what))));
@@ -633,17 +634,6 @@ impl Overlay {
                 *r = r.offset(x, y);
             }
         }
-        let card = self.shows_note(st).then(|| {
-            let size = views::size(st, &sh, self.ctx, &What::Note);
-            let from = match self.card(st) {
-                Some(c) => layout::corner(st, self.ctx, c, size),
-                None => {
-                    let pill = places.iter().find(|p| p.0 == Island::Pill).map(|p| p.1);
-                    layout::note_above_pill(st, self.ctx, pill, size, self.side.shows(Island::Pill))
-                }
-            };
-            Panel { what: What::Note, monitor: self.m.id, from }
-        });
         // The point of a place that is closest to the edge.
         let grow = edge.anchor();
         let foot = |r: Rect| (r.x + r.w * grow.0, r.y + r.h * grow.1);
@@ -778,13 +768,12 @@ impl Overlay {
         }
         let popover = floating(&panel, false);
         let grows = popover.as_ref().map_or(grow, |p| popover_anchor(st, &p.what, grow));
-        let note_anchor = if self.card(st).is_some() { (0.5, 0.5) } else { grow };
         let slots = [
             (&mut self.pop, popover, grows),
             (&mut self.sheet, sheet, if at_bar { grow } else { (0.5, 0.5) }),
             // It opens to where one reads on.
             (&mut self.menu, menu, (st.rtl as u8 as f32, 0.0)),
-            (&mut self.note, card, note_anchor),
+            (&mut self.note, card, (0.5, 0.5)),
             (&mut self.tip, tip, grow),
         ];
         for (slot, want, anchor) in slots {
@@ -891,10 +880,6 @@ impl Overlay {
     /// The corner of this screen that a notification shows in now, if it has a card.
     pub fn card(&self, st: &State) -> Option<Corner> {
         st.card(self.m.id).filter(|_| !self.kept_off || st.cfg.alerts.over_full)
-    }
-    /// Whether this screen shows a floating notification card (in a corner or above the horizontal pill).
-    pub fn shows_note(&self, st: &State) -> bool {
-        st.has_note(self.m.id) && (!self.kept_off || st.cfg.alerts.over_full)
     }
 
     /// The picture of a carried window, if any of it is on this screen.

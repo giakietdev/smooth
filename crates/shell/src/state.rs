@@ -1413,15 +1413,6 @@ impl State {
     pub fn tells(&self, monitor: isize) -> bool {
         self.told_on.is_none_or(|m| m == monitor)
     }
-    /// Whether notifications appear on the floating `Slot::Note` card (either in a chosen corner,
-    /// or right above the horizontal pill so incoming alerts never push neighboring islands).
-    pub fn note_card(&self) -> bool {
-        self.cfg.alerts.card != Corner::Off || !self.cfg.bar.edge.upright()
-    }
-    /// Whether `monitor` currently shows a floating notification card (`Slot::Note`).
-    pub fn has_note(&self, monitor: isize) -> bool {
-        self.note_card() && self.tells(monitor) && self.toast.as_ref().is_some_and(|t| t.until > Instant::now())
-    }
     /// The corner of that screen that has a card for the newest notification now.
     pub fn card(&self, monitor: isize) -> Option<Corner> {
         let there = self.tells(monitor) && self.toast.as_ref().is_some_and(|t| t.until > Instant::now());
@@ -1445,7 +1436,7 @@ impl State {
     /// What it shows when that moment is over.
     pub fn pill_below(&self, monitor: isize) -> Pill {
         let now = Instant::now();
-        let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now && self.tells(monitor) && !self.note_card());
+        let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now && self.tells(monitor) && self.cfg.alerts.card == Corner::Off);
         let shot = self.shot.map(|s| s.until).filter(|t| *t > now);
         if shot.is_some() && shot > toast {
             // Of these two whichever came last.
@@ -1794,16 +1785,11 @@ pub mod tests {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
         let note = os::notify::Note { id: 1, app: "a".into(), aumid: String::new(), title: "b".into(), body: String::new(), at: 0, face: None, click: None, source: None, tray: None, asks: false };
         st.toast = Some(Toast { note, until: Instant::now() + Duration::from_secs(60), to: To::Sender });
-        // Horizontal bar with Corner::Off floats the toast on Slot::Note above the pill instead of widening the bar.
-        assert!(st.pill(1) == Pill::Idle && st.card(1).is_none() && st.has_note(1));
-        st.cfg.bar.edge = smooth_core::config::Edge::Left;
-        assert!(st.pill(1) == Pill::Toast && st.card(1).is_none() && !st.has_note(1));
-        st.cfg.bar.edge = smooth_core::config::Edge::Bottom;
+        assert!(st.pill(1) == Pill::Toast && st.card(1).is_none());
         st.cfg.alerts.card = Corner::TopRight;
-        assert!(st.pill(1) == Pill::Idle && st.card(1) == Some(Corner::TopRight) && st.has_note(1));
+        assert!(st.pill(1) == Pill::Idle && st.card(1) == Some(Corner::TopRight));
         st.told_on = Some(2);
         assert_eq!([st.card(1), st.card(2)], [None, Some(Corner::TopRight)]);
-        assert_eq!([st.has_note(1), st.has_note(2)], [false, true]);
     }
     pub fn track(app: &str, playing: bool) -> os::media::Track {
         let (title, artist) = ("Northern Lights".into(), "The Quiet Hours".into());

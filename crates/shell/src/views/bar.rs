@@ -124,6 +124,15 @@ pub fn pill_width(st: &State, sh: &Shared, ctx: Ctx) -> f32 {
     pill(&mut f, st, ctx);
     f.x.ceil()
 }
+/// How wide a horizontal pill is at rest (`0.0` when `AtRest::Nothing` hides it).
+pub fn pill_rest_width(st: &State, sh: &Shared, ctx: Ctx) -> f32 {
+    if st.cfg.pill.at_rest == AtRest::Nothing {
+        return 0.0;
+    }
+    let mut f = Flow { ui: None, sh, c: st.pal, x: 0.0, h: PILL_H, down: false };
+    says(&mut f, st, ctx, Pill::Idle, 0.0);
+    f.x.ceil()
+}
 pub fn pill_height(st: &State, monitor: isize) -> f32 {
     match st.pill(monitor) {
         Pill::Toast => 62.0,
