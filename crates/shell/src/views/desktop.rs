@@ -3,7 +3,8 @@ use crate::state::*;
 use crate::ui::*;
 use smooth_core::color::{rgb, Color};
 use smooth_core::desktop::{
-    grid_cols, grid_content_h, path_label, BoxMode, BoxVibe, DesktopBox, DesktopItem, BODY_PAD, COLOR_SWATCHES, DEFAULT_H, DEFAULT_W, FOLDER_H, FOLDER_W, HEADER_H, MIN_H, MIN_W, TILE_H,
+    grid_cols, grid_content_h, normalize_folder_grid, path_label, BoxMode, BoxVibe, DesktopBox, DesktopItem, BODY_PAD, COLOR_SWATCHES, DEFAULT_H, DEFAULT_W, FOLDER_H, FOLDER_W, HEADER_H, MIN_H,
+    MIN_W, TILE_H,
 };
 use smooth_core::i18n::tr;
 use smooth_core::search;
@@ -12,8 +13,6 @@ use smooth_core::{rect, Rect};
 pub const RENAME_SIZE: (f32, f32) = (280.0, 96.0);
 pub const STYLE_SIZE: (f32, f32) = (376.0, 344.0);
 const PICKER_ROW: f32 = 40.0;
-
-const MODE_PRESETS: [(BoxMode, &str, &str); 2] = [(BoxMode::Fence, "Box", "Khung"), (BoxMode::Folder, "2×2 Folder", "Thư mục 2×2")];
 
 const VIBE_PRESETS: [(BoxVibe, &str, &str); 4] =
     [(BoxVibe::Minimal, "Minimal", "Tối giản"), (BoxVibe::Pastel, "Pastel", "Pastel"), (BoxVibe::Neon, "Neon", "Neon"), (BoxVibe::Doodle, "Doodle", "Doodle")];
@@ -208,27 +207,30 @@ fn draw_folder_tile(ui: &mut Ui, b: &DesktopBox, id: u32, accent: Color) {
     if b.items.is_empty() {
         ui.p.icon(g::ADD, grid_box, 24.0, ui.c.faint);
     } else {
-        let inner = grid_box.inset(9.0, 9.0);
-        let gap = 8.0;
-        let cell = (inner.w - gap) / 2.0;
-        for (i, item) in b.items.iter().take(4).enumerate() {
-            let r = rect(inner.x + (i % 2) as f32 * (cell + gap), inner.y + (i / 2) as f32 * (cell + gap), cell, cell);
+        let cols = usize::from(normalize_folder_grid(b.folder_grid));
+        let max_icons = cols * cols;
+        let (pad, gap, icon_sz, badge_h, badge_font, badge_inset) = if cols == 3 { (7.0, 4.0, 26.0, 16.0, 9.5, 3.0) } else { (9.0, 8.0, 38.0, 18.0, 10.5, 4.0) };
+        let inner = grid_box.inset(pad, pad);
+        let cell = (inner.w - gap * (cols - 1) as f32) / cols as f32;
+        for (i, item) in b.items.iter().take(max_icons).enumerate() {
+            let r = rect(inner.x + (i % cols) as f32 * (cell + gap), inner.y + (i / cols) as f32 * (cell + gap), cell, cell);
             let icon = match item {
                 DesktopItem::App { id: app_id } => IconRef::App(app_id.clone()),
                 DesktopItem::Path { path, .. } => IconRef::File(path.clone()),
             };
-            ui.picture(&icon, r.center(38.0, 38.0));
+            ui.picture(&icon, r.center(icon_sz, icon_sz));
         }
-        if b.items.len() > 4 {
-            let more = format!("+{}", b.items.len() - 4);
-            let bw = (ui.p.measure(&more, 10.5, 700).ceil() + 9.0).max(22.0);
-            let badge = rect(grid_box.right() - bw - 4.0, grid_box.bottom() - 18.0 - 4.0, bw, 18.0);
+        if b.items.len() > max_icons {
+            let more = format!("+{}", b.items.len() - max_icons);
+            let bw = (ui.p.measure(&more, badge_font, 700).ceil() + 8.0).max(badge_h + 4.0);
+            let badge = rect(grid_box.right() - bw - badge_inset, grid_box.bottom() - badge_h - badge_inset, bw, badge_h);
+            let brad = badge_h / 2.0;
             if ui.c.edge.is_some() {
-                ui.plate(badge, 9.0, ui.c.card);
-                ui.center(&more, badge, 10.5, 700, ui.c.text);
+                ui.plate(badge, brad, ui.c.card);
+                ui.center(&more, badge, badge_font, 700, ui.c.text);
             } else {
-                ui.p.fill(badge, 9.0, accent);
-                ui.center(&more, badge, 10.5, 700, ui.c.on_accent);
+                ui.p.fill(badge, brad, accent);
+                ui.center(&more, badge, badge_font, 700, ui.c.on_accent);
             }
         }
     }
@@ -512,6 +514,7 @@ fn style_chip(ui: &mut Ui, r: Rect, label: &str, selected: bool, accent: Color, 
 pub fn draw_style(ui: &mut Ui, box_id: u32) {
     let Some(b) = ui.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id) else { return };
     let cur_mode = b.mode;
+    let cur_grid = normalize_folder_grid(b.folder_grid);
     let cur_vibe = b.vibe;
     let cur_buddy = b.buddy.as_str();
     let cur_icon = if b.icon.is_empty() { "folder" } else { b.icon.as_str() };
@@ -523,14 +526,14 @@ pub fn draw_style(ui: &mut Ui, box_id: u32) {
     ui.icon_button(head.cut_right(24.0).center(24.0, 24.0), g::CLOSE, tr("Close"), Act::Close);
     ui.text(desk_text("Decorate box", "Trang trí khung"), head, 13.5, 600, ui.c.text);
 
-    // 1. Box mode: Fence | 2x2 Folder
+    // 1. Box mode: Wide box | 2×2 folder | 3×3 folder
     a.cut_top(6.0);
     ui.text(desk_text("Box mode", "Kiểu khung"), a.cut_top(15.0), 11.5, 500, ui.c.dim);
     a.cut_top(4.0);
-    let mode_row = a.cut_top(30.0);
-    for (cell, &(mode, en, vi)) in mode_row.columns(2, 8.0).into_iter().zip(&MODE_PRESETS) {
-        style_chip(ui, cell, desk_text(en, vi), cur_mode == mode, accent, Act::DesktopSetMode(box_id, mode));
-    }
+    let mode_cells = a.cut_top(30.0).columns(3, 6.0);
+    style_chip(ui, mode_cells[0], desk_text("Box", "Khung rộng"), cur_mode == BoxMode::Fence, accent, Act::DesktopSetMode(box_id, BoxMode::Fence));
+    style_chip(ui, mode_cells[1], desk_text("2×2", "2×2"), cur_mode == BoxMode::Folder && cur_grid == 2, accent, Act::DesktopSetFolderGrid(box_id, 2));
+    style_chip(ui, mode_cells[2], desk_text("3×3", "3×3"), cur_mode == BoxMode::Folder && cur_grid == 3, accent, Act::DesktopSetFolderGrid(box_id, 3));
 
     // 2. Box vibe: Minimal | Pastel | Neon | Doodle
     a.cut_top(8.0);
@@ -661,6 +664,14 @@ mod tests {
                 _ => None,
             })
             .collect();
+        let grid_acts: Vec<(u32, u8)> = out
+            .spots
+            .iter()
+            .filter_map(|s| match &s.act {
+                Act::DesktopSetFolderGrid(id, grid) => Some((*id, *grid)),
+                _ => None,
+            })
+            .collect();
         let vibe_acts: Vec<(u32, BoxVibe)> = out
             .spots
             .iter()
@@ -694,7 +705,8 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(mode_acts.len(), 2, "Fence + Folder mode choices");
+        assert_eq!(mode_acts, vec![(4, BoxMode::Fence)], "Wide box mode choice");
+        assert_eq!(grid_acts, vec![(4, 2), (4, 3)], "2x2 and 3x3 compact folder choices");
         assert_eq!(vibe_acts.len(), 4, "4 vibe choices");
         assert_eq!(buddy_acts.len(), 6, "Off + 5 chibi buddy presets");
         assert_eq!(pick_buddy, 1, "PNG picker button present");
@@ -702,7 +714,7 @@ mod tests {
         assert_eq!(color_acts.len(), 8, "auto + 7 color swatches");
         assert!(out.spots.iter().any(|s| matches!(s.act, Act::Close)), "close button present");
 
-        assert!(smooth_core::desktop::set_box_mode(&mut st.cfg.desktop.boxes, 4, BoxMode::Folder));
+        assert!(smooth_core::desktop::set_box_folder_grid(&mut st.cfg.desktop.boxes, 4, 3));
         assert!(smooth_core::desktop::set_box_vibe(&mut st.cfg.desktop.boxes, 4, BoxVibe::Neon));
         assert!(smooth_core::desktop::set_box_buddy(&mut st.cfg.desktop.boxes, 4, "mochi"));
         let (id, icon) = icon_acts.iter().find(|(_, k)| k == "code").unwrap();
@@ -710,7 +722,7 @@ mod tests {
         let (id, color) = color_acts.iter().find(|(_, c)| c == "#8b5cf6").unwrap();
         assert!(smooth_core::desktop::set_box_color(&mut st.cfg.desktop.boxes, *id, color));
         let b = &st.cfg.desktop.boxes[0];
-        assert_eq!((b.mode, b.vibe, b.buddy.as_str(), b.icon.as_str(), b.color.as_str()), (BoxMode::Folder, BoxVibe::Neon, "mochi", "code", "#8b5cf6"));
+        assert_eq!((b.mode, b.folder_grid, b.vibe, b.buddy.as_str(), b.icon.as_str(), b.color.as_str()), (BoxMode::Folder, 3, BoxVibe::Neon, "mochi", "code", "#8b5cf6"));
     }
 
     #[test]
@@ -774,6 +786,16 @@ mod tests {
         st.cfg.desktop.boxes.push(DesktopBox { id: 13, title: "".into(), mode: BoxMode::Folder, ..Default::default() });
         let empty = easel.draw(&st, crate::ui::tests::screen(1080.0), (FOLDER_W, FOLDER_H), |ui| draw_box(ui, 13));
         assert!(matches!(empty.spots[0].act, Act::DesktopToggleFolder(13)));
+
+        // Compact 3x3 folder keeps identical tile bounds and requests up to 9 preview icons.
+        let twelve: Vec<DesktopItem> = (0..12).map(|i| DesktopItem::App { id: format!("grid3.{i}") }).collect();
+        st.cfg.desktop.boxes.push(DesktopBox { id: 14, title: "Tools".into(), mode: BoxMode::Folder, folder_grid: 3, items: twelve, ..Default::default() });
+        assert_eq!(size(&st, 14), (FOLDER_W, FOLDER_H));
+        st.wanted.borrow_mut().clear();
+        let grid3 = easel.draw(&st, crate::ui::tests::screen(1080.0), (FOLDER_W, FOLDER_H), |ui| draw_box(ui, 14));
+        assert!(grid3.body.is_none());
+        assert!(matches!(grid3.spots[0].act, Act::DesktopToggleFolder(14)));
+        assert_eq!(st.wanted.borrow().len(), 9, "3x3 compact folder previews up to 9 items");
 
         // Unfolded folder shows full body grid and fold button emits DesktopToggleFolder(12).
         st.desk_open_folder = Some(12);

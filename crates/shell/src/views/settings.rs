@@ -779,7 +779,15 @@ fn desktop(l: &mut List) {
             desk_text("Disconnected screen", "Màn hình đã rút dây").into()
         };
         let count_word = desk_text(if b.items.len() == 1 { "item" } else { "items" }, "mục");
-        let mode_tag = if b.mode == smooth_core::desktop::BoxMode::Folder { " · 2×2" } else { "" };
+        let mode_tag = if b.mode == smooth_core::desktop::BoxMode::Folder {
+            if smooth_core::desktop::normalize_folder_grid(b.folder_grid) == 3 {
+                " · 3×3"
+            } else {
+                " · 2×2"
+            }
+        } else {
+            ""
+        };
         let sub = format!("{mon_name} · {} {count_word}{mode_tag}", b.items.len());
         let needs_move = !here_key.is_empty() && b.monitor != here_key;
         let ctl = 108.0 + if needs_move { move_w + 8.0 } else { 0.0 };

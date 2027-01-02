@@ -2018,6 +2018,7 @@ mod tests {
             icon: "code".into(),
             color: "#3b82f6".into(),
             mode: crate::desktop::BoxMode::Folder,
+            folder_grid: 3,
             vibe: crate::desktop::BoxVibe::Pastel,
             buddy: "cat".into(),
             items: vec![DesktopItem::App { id: "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".into() }, DesktopItem::Path { path: r"C:\Tools\Notes.lnk".into(), label: "Notes".into() }],

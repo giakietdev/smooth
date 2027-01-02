@@ -450,6 +450,7 @@ pub enum Act {
     DesktopSetIcon(u32, String),
     DesktopSetColor(u32, String),
     DesktopSetMode(u32, BoxMode),
+    DesktopSetFolderGrid(u32, u8),
     DesktopSetVibe(u32, BoxVibe),
     DesktopSetBuddy(u32, String),
     DesktopPickBuddy(u32),

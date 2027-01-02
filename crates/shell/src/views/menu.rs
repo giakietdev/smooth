@@ -397,7 +397,14 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
         Menu::DesktopBox(id) => {
             let Some(b) = st.cfg.desktop.boxes.iter().find(|b| b.id == *id) else { return vec![] };
             let (mode_gl, mode_label, next_mode) = match b.mode {
-                smooth_core::desktop::BoxMode::Fence => (g::APPS, super::desktop::desk_text("Switch to 2×2 folder", "Chuyển sang Thư mục 2×2"), smooth_core::desktop::BoxMode::Folder),
+                smooth_core::desktop::BoxMode::Fence => {
+                    let label = if smooth_core::desktop::normalize_folder_grid(b.folder_grid) == 3 {
+                        super::desktop::desk_text("Switch to 3×3 folder", "Chuyển sang Thư mục 3×3")
+                    } else {
+                        super::desktop::desk_text("Switch to 2×2 folder", "Chuyển sang Thư mục 2×2")
+                    };
+                    (g::APPS, label, smooth_core::desktop::BoxMode::Folder)
+                }
                 smooth_core::desktop::BoxMode::Folder => (g::WINDOW, super::desktop::desk_text("Switch to regular box", "Chuyển sang Khung thường"), smooth_core::desktop::BoxMode::Fence),
             };
             let (col_gl, col_label, col_act) = match b.mode {

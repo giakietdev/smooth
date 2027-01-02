@@ -15,6 +15,7 @@ pub const MIN_W: f32 = 216.0;
 pub const MIN_H: f32 = 168.0;
 pub const FOLDER_W: f32 = 148.0;
 pub const FOLDER_H: f32 = 164.0;
+pub const DEFAULT_FOLDER_GRID: u8 = 2;
 pub const TILE_W: f32 = 88.0;
 pub const TILE_H: f32 = 92.0;
 pub const DEFAULT_W: f32 = 312.0;
@@ -96,6 +97,7 @@ impl DesktopCfg {
             b.h = if b.h.is_finite() { b.h.max(MIN_H) } else { DEFAULT_H };
             b.icon = normalize_icon(&b.icon);
             b.color = normalize_color(&b.color);
+            b.folder_grid = normalize_folder_grid(b.folder_grid);
             b.buddy = normalize_buddy(&b.buddy);
             b.items.retain(|item| match item {
                 DesktopItem::App { id } => !id.trim().is_empty(),
@@ -139,8 +141,10 @@ pub struct DesktopBox {
     pub icon: String,
     /// Optional `#rrggbb` accent hex (`""` = system accent).
     pub color: String,
-    /// Display mode: full glass fence or compact phone-style 2x2 folder tile.
+    /// Display mode: full glass fence or compact phone-style 2x2/3x3 folder tile.
     pub mode: BoxMode,
+    /// Compact folder preview grid side length (`2` for 2×2, `3` for 3×3).
+    pub folder_grid: u8,
     /// Per-box visual decoration preset.
     pub vibe: BoxVibe,
     /// Optional peeking mascot (`""` = off, one of `ALLOWED_BUDDIES`, or `"file:<normalized_path>"`).
@@ -162,6 +166,7 @@ impl Default for DesktopBox {
             icon: String::new(),
             color: String::new(),
             mode: BoxMode::default(),
+            folder_grid: DEFAULT_FOLDER_GRID,
             vibe: BoxVibe::default(),
             buddy: String::new(),
             items: vec![],
@@ -186,6 +191,14 @@ pub fn normalize_color(raw: &str) -> String {
         return String::new();
     }
     crate::color::Color::parse(s).map(|c| c.hex()).unwrap_or_default()
+}
+
+/// Normalize a compact folder preview grid side length to `2` (2×2) or `3` (3×3).
+pub fn normalize_folder_grid(raw: u8) -> u8 {
+    match raw {
+        3 => 3,
+        _ => DEFAULT_FOLDER_GRID,
+    }
 }
 
 /// Normalize a box mascot key to `""`, a lowercase preset in `ALLOWED_BUDDIES`, or `"file:<normalized_path>"`.
@@ -235,6 +248,19 @@ pub fn set_box_mode(boxes: &mut [DesktopBox], box_id: u32, mode: BoxMode) -> boo
         return false;
     }
     b.mode = mode;
+    true
+}
+
+/// Switch `box_id` to `BoxMode::Folder` with the normalized preview grid (`2` or `3`).
+/// Returns `true` when the box existed and either `mode` or `folder_grid` changed.
+pub fn set_box_folder_grid(boxes: &mut [DesktopBox], box_id: u32, grid: u8) -> bool {
+    let Some(b) = boxes.iter_mut().find(|b| b.id == box_id) else { return false };
+    let next_grid = normalize_folder_grid(grid);
+    if b.mode == BoxMode::Folder && b.folder_grid == next_grid {
+        return false;
+    }
+    b.mode = BoxMode::Folder;
+    b.folder_grid = next_grid;
     true
 }
 
@@ -752,6 +778,7 @@ color = "#3b82f6"
         assert_eq!(cfg.boxes.len(), 1);
         let b = &cfg.boxes[0];
         assert_eq!(b.mode, BoxMode::Fence);
+        assert_eq!(b.folder_grid, DEFAULT_FOLDER_GRID);
         assert_eq!(b.vibe, BoxVibe::Minimal);
         assert_eq!(b.buddy, "");
 
@@ -760,12 +787,14 @@ color = "#3b82f6"
 id = 6
 title = "GenZ"
 mode = "folder"
+folder_grid = 3
 vibe = "neon"
 buddy = "MOCHI"
 "#;
         let mut parsed: DesktopCfg = toml::from_str(with_new).unwrap();
         parsed.repair();
         assert_eq!(parsed.boxes[0].mode, BoxMode::Folder);
+        assert_eq!(parsed.boxes[0].folder_grid, 3);
         assert_eq!(parsed.boxes[0].vibe, BoxVibe::Neon);
         assert_eq!(parsed.boxes[0].buddy, "mochi");
     }
@@ -805,6 +834,16 @@ buddy = "MOCHI"
         assert!(!set_box_mode(&mut cfg.boxes, 1, BoxMode::Folder), "unchanged mode returns false");
         assert!(!set_box_mode(&mut cfg.boxes, 99, BoxMode::Folder), "missing box returns false");
         assert_eq!(cfg.boxes[0].mode, BoxMode::Folder);
+
+        assert!(set_box_folder_grid(&mut cfg.boxes, 1, 3));
+        assert!(!set_box_folder_grid(&mut cfg.boxes, 1, 3), "unchanged folder grid returns false");
+        assert!(!set_box_folder_grid(&mut cfg.boxes, 99, 3), "missing box returns false");
+        assert_eq!((cfg.boxes[0].mode, cfg.boxes[0].folder_grid), (BoxMode::Folder, 3));
+        assert!(set_box_folder_grid(&mut cfg.boxes, 2, 99), "out-of-range grid normalizes to 2 and enables Folder mode");
+        assert_eq!((cfg.boxes[1].mode, cfg.boxes[1].folder_grid), (BoxMode::Folder, 2));
+        cfg.boxes[2].folder_grid = 0;
+        cfg.repair();
+        assert_eq!(cfg.boxes[2].folder_grid, 2);
 
         assert!(set_box_vibe(&mut cfg.boxes, 1, BoxVibe::Doodle));
         assert!(!set_box_vibe(&mut cfg.boxes, 1, BoxVibe::Doodle), "unchanged vibe returns false");

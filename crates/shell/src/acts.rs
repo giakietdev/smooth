@@ -95,6 +95,7 @@ fn brings_nothing(a: &Act) -> bool {
             | Act::DesktopSetIcon(..)
             | Act::DesktopSetColor(..)
             | Act::DesktopSetMode(..)
+            | Act::DesktopSetFolderGrid(..)
             | Act::DesktopSetVibe(..)
             | Act::DesktopSetBuddy(..)
             | Act::DesktopToggleFolder(_)
@@ -966,6 +967,11 @@ impl App {
                 }
                 self.set(|c| {
                     smooth_core::desktop::set_box_mode(&mut c.desktop.boxes, id, mode);
+                });
+            }
+            Act::DesktopSetFolderGrid(id, grid) => {
+                self.set(|c| {
+                    smooth_core::desktop::set_box_folder_grid(&mut c.desktop.boxes, id, grid);
                 });
             }
             Act::DesktopSetVibe(id, vibe) => {
