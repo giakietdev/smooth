@@ -229,14 +229,91 @@ static QUIET: Mutex<Vec<String>> = Mutex::new(vec![]);
 pub fn quiet(players: &[String]) {
     *QUIET.lock().unwrap() = players.to_vec();
 }
-/// Whose music to follow. Windows says who is `current`; if that is a quiet one, whoever plays comes first, or the one `before`.
-fn follow<'a>(current: &'a str, before: &'a str, players: &'a [Player], quiet: &[String]) -> &'a str {
-    let loud = |p: &&Player| !quiet.contains(&p.app);
-    if !quiet.iter().any(|q| q == current) {
-        return current;
+/// Snapshot of a watched session's playback and timeline state, used to detect track changes
+/// even when a browser forgets or delays `MediaPropertiesChanged`.
+#[derive(Clone, Copy, Debug)]
+struct Playback {
+    playing: bool,
+    position: f64,
+    duration: f64,
+    at: Instant,
+}
+impl Playback {
+    fn from_track(t: &Track) -> Self {
+        Self { playing: t.playing, position: t.position, duration: t.duration, at: t.at }
     }
-    let plays = players.iter().filter(loud).find(|p| p.playing);
-    plays.or_else(|| players.iter().filter(loud).find(|p| p.app == before)).map_or(current, |p| &p.app)
+    fn position_at(&self, now: Instant) -> f64 {
+        let elapsed = if self.playing { now.saturating_duration_since(self.at).as_secs_f64() } else { 0.0 };
+        let p = self.position + elapsed;
+        if self.duration > 0.0 {
+            p.min(self.duration)
+        } else {
+            p
+        }
+    }
+}
+
+/// Whether a playback or timeline change on the same session looks like a new track or resumed
+/// video whose metadata should be re-read even without `MediaPropertiesChanged`.
+fn should_refresh_song(prev: Option<Playback>, cur: Playback, seeking: bool) -> bool {
+    let Some(was) = prev else { return false };
+    // Paused -> Playing: catches resuming a tab or switching from a paused tab to a playing one.
+    if !was.playing && cur.playing {
+        return true;
+    }
+    let elapsed = cur.at.saturating_duration_since(was.at).as_secs_f64();
+    // Duration shrank, or jumped ahead faster than real-time livestream DVR growth.
+    if cur.duration + 1.5 < was.duration || cur.duration > was.duration + elapsed + 2.0 {
+        return true;
+    }
+    // Timeline jumped back near the start of a new video/track (ignore our own Seek command).
+    if !seeking && cur.position < 3.0 && was.position_at(cur.at) > cur.position + 3.0 {
+        return true;
+    }
+    false
+}
+
+/// Which player key to follow instead of `current`, if any (`None` keeps Windows' `current`).
+/// If `current` is quiet, prefer a loud playing player or keep a loud `before`.
+/// If `current` is loud but paused, follow a loud playing player (including another session of the same browser).
+fn follow_key(current: (&str, Option<u64>, bool), before: (&str, Option<u64>), players: &[Player], quiet: &[String]) -> Option<u64> {
+    let (cur_app, cur_key, cur_playing) = current;
+    let (before_app, before_key) = before;
+    let loud = |p: &&Player| !quiet.contains(&p.app);
+    let is_before = |p: &&Player| match before_key {
+        Some(k) => p.key == k,
+        None => !before_app.is_empty() && p.app == before_app,
+    };
+    let is_current = |p: &&Player| cur_key.is_some_and(|k| p.key == k);
+    let playing = || players.iter().filter(loud).find(|p| p.playing && is_before(p)).or_else(|| players.iter().filter(loud).find(|p| p.playing && !is_current(p)));
+
+    if quiet.iter().any(|q| q == cur_app) {
+        return playing().or_else(|| players.iter().filter(loud).find(is_before)).map(|p| p.key);
+    }
+    if cur_playing {
+        return None;
+    }
+    playing().map(|p| p.key)
+}
+
+fn transport_key(transports: &[Transport], session: &Session, app: &str) -> Option<u64> {
+    transports.iter().find(|t| t.session == *session).map(|t| t.key).or_else(|| {
+        let mut same = transports.iter().filter(|t| t.app == app);
+        same.next().filter(|_| same.next().is_none()).map(|t| t.key)
+    })
+}
+
+/// Whether `chosen` refers to the same watched session, accounting for fresh WinRT wrappers
+/// while still distinguishing multiple sessions of the same browser by transport key.
+fn same_session(same_obj: bool, before: (Option<u64>, &str), chosen: (Option<u64>, &str), reselect: bool) -> bool {
+    if same_obj {
+        return true;
+    }
+    match (before.0, chosen.0) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => !reselect && !chosen.1.is_empty() && chosen.1 == before.1,
+        _ => false,
+    }
 }
 
 struct Watch {
@@ -330,8 +407,10 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
         let mut watch: Option<Watch> = None;
         let mut picked: Option<(Session, String)> = None;
         let mut song = (String::new(), String::new(), None);
-        // Has a missing cover been asked for a second time?
+        // Has a missing title or cover been asked for a second time?
         let mut again = false;
+        let mut prev_playback: Option<Playback> = None;
+        let mut sought_at: Option<Instant> = None;
         let mut last: Option<Track> = None;
         let mut start = 0.0f64;
         let (mut news, mut wish) = (News { sessions: true, ..Default::default() }, None);
@@ -375,28 +454,59 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
             let turn = other.is_some();
             picked = other.or(picked);
             let quiet = QUIET.lock().unwrap().clone();
-            if news.sessions || turn || watch.is_none() || news.players && !quiet.is_empty() {
-                let of = |app: &str| all.iter().find(|s| name(s) == app).cloned();
+            if news.sessions || turn || watch.is_none() || news.players {
                 let before = watch.as_ref().map(|w| name(&w.session)).unwrap_or_default();
-                let chosen = picked.as_ref().and_then(|(s, app)| Some(all[place(&all, s, app, name)?].clone())).or_else(|| {
-                    let current = m.GetCurrentSession().ok()?;
-                    let id = name(&current);
-                    let app = follow(&id, &before, &players, &quiet);
-                    if app == id {
-                        Some(current)
-                    } else {
-                        of(app)
-                    }
-                });
+                let before_key = watch.as_ref().and_then(|w| transport_key(&transports, &w.session, &before));
+                let chosen: Option<(Session, Option<u64>)> = picked
+                    .as_ref()
+                    .and_then(|(s, app)| {
+                        let s = all[place(&all, s, app, name)?].clone();
+                        let k = transport_key(&transports, &s, app);
+                        Some((s, k))
+                    })
+                    .or_else(|| {
+                        if let Ok(current) = m.GetCurrentSession() {
+                            let id = name(&current);
+                            let cur_key = transport_key(&transports, &current, &id);
+                            let cur_playing = current
+                                .GetPlaybackInfo()
+                                .and_then(|i| i.PlaybackStatus())
+                                .map(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                                .unwrap_or_else(|_| cur_key.and_then(|k| players.iter().find(|p| p.key == k)).is_some_and(|p| p.playing));
+                            if let Some(key) = follow_key((&id, cur_key, cur_playing), (&before, before_key), &players, &quiet) {
+                                if let Some(t) = transports.iter().find(|t| t.key == key) {
+                                    return Some((t.session.clone(), Some(key)));
+                                }
+                            }
+                            Some((current, cur_key))
+                        } else {
+                            let loud = |p: &&Player| !quiet.contains(&p.app);
+                            let key = players.iter().filter(loud).find(|p| p.playing).map(|p| p.key)?;
+                            let t = transports.iter().find(|t| t.key == key)?;
+                            Some((t.session.clone(), Some(key)))
+                        }
+                    });
                 // Without news of sessions they are the ones they were, whatever object Windows hands out for them.
-                let same = matches!((&watch, &chosen), (Some(w), Some(c)) if w.session == *c || !news.sessions && !turn && name(c) == before);
+                let same = match (&watch, &chosen) {
+                    (None, None) => true,
+                    (Some(w), Some((c, chosen_key))) => same_session(w.session == *c, (before_key, &before), (*chosen_key, &name(c)), news.sessions || turn),
+                    _ => false,
+                };
                 if !same {
-                    watch = chosen.and_then(|c| Watch::new(c, &own).ok());
+                    watch = chosen.and_then(|(c, _)| Watch::new(c, &own).ok());
+                    song = Default::default();
+                    prev_playback = None;
+                    again = false;
+                    sought_at = None;
                     news.song = true;
                 }
             }
+            let mut got = None;
             if let Some(w) = &watch {
                 let s = &w.session;
+                if matches!(wish, Some(Cmd::Seek(_))) {
+                    sought_at = Some(Instant::now());
+                }
                 let _ = match wish {
                     Some(Cmd::Toggle) => s.TryTogglePlayPauseAsync().map(|_| ()),
                     Some(Cmd::Next) => s.TrySkipNextAsync().map(|_| ()),
@@ -404,7 +514,18 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                     Some(Cmd::Seek(t)) => s.TryChangePlaybackPositionAsync(((t.max(0.0) + start) * TICKS) as i64).map(|_| ()),
                     _ => Ok(()),
                 };
-                if !(news.song || again || song.0.is_empty()) && song.2.is_none() {
+                // Read synchronous playback/timeline first so we can spot track changes even when
+                // a browser forgets or delays `MediaPropertiesChanged`.
+                got = read(s, &song, &all).ok();
+                if let Some((t, _)) = &got {
+                    let cur = Playback::from_track(t);
+                    let seeking = sought_at.is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+                    if !news.song && should_refresh_song(prev_playback, cur, seeking) {
+                        news.song = true;
+                    }
+                    prev_playback = Some(cur);
+                }
+                if !(news.song || again) && (song.0.is_empty() || song.2.is_none()) {
                     (news.song, again) = (true, true);
                 }
                 if news.song {
@@ -419,11 +540,19 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                             song = (title, artist, new.map(Arc::new));
                         }
                     }
+                    if let Some((t, _)) = &mut got {
+                        t.title = song.0.clone();
+                        t.artist = song.1.clone();
+                        t.cover = song.2.clone();
+                    }
                 }
             } else {
                 song = Default::default();
+                prev_playback = None;
+                again = false;
+                sought_at = None;
             }
-            let got = watch.as_ref().and_then(|w| read(&w.session, &song, &all).ok()).filter(|(t, _)| !t.title.is_empty());
+            let got = got.filter(|(t, _)| !t.title.is_empty());
             start = got.as_ref().map_or(0.0, |(_, s)| *s);
             let now = got.map(|(t, _)| t);
             if now != last {
@@ -444,16 +573,58 @@ mod tests {
     use super::*;
     #[test]
     fn a_quiet_player_leaves_the_place_to_another() {
-        let player = |app: &str, playing| Player { key: 0, app: app.into(), playing, can_play_pause: true, can_prev: true, can_next: true };
+        let player = |key, app: &str, playing| Player { key, app: app.into(), playing, can_play_pause: true, can_prev: true, can_next: true };
         let quiet = ["video".to_string()];
-        let both = [player("video", true), player("songs", true)];
-        assert_eq!(follow("video", "", &both, &[]), "video");
-        assert_eq!(follow("video", "", &both, &quiet), "songs");
-        assert_eq!(follow("songs", "", &both, &quiet), "songs");
+        let both = [player(1, "video", true), player(2, "songs", true)];
+        assert_eq!(follow_key(("video", Some(1), true), ("", None), &both, &[]), None);
+        assert_eq!(follow_key(("video", Some(1), true), ("", None), &both, &quiet), Some(2));
+        assert_eq!(follow_key(("songs", Some(2), true), ("", None), &both, &quiet), None);
         // Paused, it stays until something else plays.
-        let paused = [player("video", true), player("songs", false), player("radio", false)];
-        assert_eq!(follow("video", "songs", &paused, &quiet), "songs");
-        assert_eq!(follow("video", "", &paused, &quiet), "video");
+        let paused = [player(1, "video", true), player(2, "songs", false), player(3, "radio", false)];
+        assert_eq!(follow_key(("video", Some(1), true), ("songs", Some(2)), &paused, &quiet), Some(2));
+        assert_eq!(follow_key(("video", Some(1), true), ("", None), &paused, &quiet), None);
+    }
+    #[test]
+    fn paused_current_follows_playing_session_and_respects_quiet_and_same_app() {
+        let player = |key, app: &str, playing| Player { key, app: app.into(), playing, can_play_pause: true, can_prev: true, can_next: true };
+        // Default quiet = []: paused current switches to another playing session.
+        let mixed = [player(1, "coccoc", false), player(2, "spotify", true)];
+        assert_eq!(follow_key(("coccoc", Some(1), false), ("coccoc", Some(1)), &mixed, &[]), Some(2));
+        // Quiet player that is playing must NOT steal focus from paused loud current.
+        assert_eq!(follow_key(("coccoc", Some(1), false), ("coccoc", Some(1)), &mixed, &["spotify".into()]), None);
+        // Two sessions of the same browser: paused session #1 yields to playing session #2.
+        let same_browser = [player(1, "coccoc", false), player(2, "coccoc", true)];
+        assert_eq!(follow_key(("coccoc", Some(1), false), ("coccoc", Some(1)), &same_browser, &[]), Some(2));
+        assert!(!same_session(false, (Some(1), "coccoc"), (Some(2), "coccoc"), false));
+        assert!(same_session(false, (Some(2), "coccoc"), (Some(2), "coccoc"), false));
+        // When multiple loud players are playing and current pauses, prefer the previously watched one.
+        let multi = [player(1, "coccoc", false), player(2, "edge", true), player(3, "music", true)];
+        assert_eq!(follow_key(("coccoc", Some(1), false), ("music", Some(3)), &multi, &[]), Some(3));
+        // When every player is paused, stay on Windows' current session.
+        let idle = [player(1, "coccoc", false), player(2, "spotify", false)];
+        assert_eq!(follow_key(("coccoc", Some(1), false), ("coccoc", Some(1)), &idle, &[]), None);
+    }
+    #[test]
+    fn refresh_song_detects_track_change_without_spamming_normal_or_live_playback() {
+        let t0 = Instant::now();
+        let pb = |playing, position, duration, dt_ms| Playback { playing, position, duration, at: t0 + Duration::from_millis(dt_ms) };
+        let playing_a = pb(true, 40.0, 180.0, 0);
+        // First observation on a session is already fetched by news.song.
+        assert!(!should_refresh_song(None, playing_a, false));
+        // Normal playback ticks and pausing do not re-read metadata.
+        assert!(!should_refresh_song(Some(playing_a), pb(true, 45.0, 180.0, 5_000), false));
+        assert!(!should_refresh_song(Some(playing_a), pb(false, 45.0, 180.0, 5_000), false));
+        // Livestream DVR window growing at 1x speed does not spam async metadata reads.
+        assert!(!should_refresh_song(Some(pb(true, 118.0, 120.0, 0)), pb(true, 123.0, 125.0, 5_000), false));
+        // Paused -> Playing refreshes metadata (catches switching from a paused tab to a playing one).
+        assert!(should_refresh_song(Some(pb(false, 40.0, 180.0, 0)), pb(true, 40.0, 180.0, 500), false));
+        // Abrupt duration shrink or jump detects a new video even while continuously playing.
+        assert!(should_refresh_song(Some(playing_a), pb(true, 1.0, 15.0, 500), false));
+        assert!(should_refresh_song(Some(pb(true, 8.0, 15.0, 0)), pb(true, 1.0, 300.0, 500), false));
+        // Timeline reset to start detects auto-next even when the next video has the exact same duration.
+        assert!(should_refresh_song(Some(pb(true, 14.0, 15.0, 0)), pb(true, 0.2, 15.0, 1_000), false));
+        // User's own Seek back to 0:00 on the same track does not trigger a spurious refresh.
+        assert!(!should_refresh_song(Some(playing_a), pb(true, 0.0, 180.0, 500), true));
     }
     #[test]
     fn a_player_is_found_by_its_name_only_if_that_is_its_own() {
