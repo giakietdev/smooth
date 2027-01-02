@@ -862,7 +862,9 @@ impl App {
                     }
                     Some(smooth_core::desktop::DesktopItem::Path { path, .. }) => {
                         let tools = self.st.cfg.tools.clone();
-                        util::thread("open", move || launch(&tools, &path));
+                        util::thread("open", move || {
+                            let _ = launch(&tools, &path);
+                        });
                     }
                     None => {}
                 }

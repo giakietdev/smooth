@@ -161,7 +161,7 @@ impl DeskLayer {
     pub fn settle(&self) {
         for s in self.boxes.values() {
             let _ = s.glass.settle();
-            let _ = s.page.settle();
+            let _ = s.page.settle(self.scale);
         }
     }
 
