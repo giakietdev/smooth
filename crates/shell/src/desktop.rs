@@ -68,6 +68,7 @@ pub struct DeskLayer {
     gfx: Rc<Gfx>,
     _target: DesktopWindowTarget,
     root: ContainerVisual,
+    boxes_root: ContainerVisual,
     style: GlassStyle,
     wall: Option<Layer>,
     lens: Lens,
@@ -79,6 +80,67 @@ pub struct DeskLayer {
     region: Vec<(i32, i32, i32, i32, i32)>,
     held: Option<Held>,
     shown: bool,
+}
+
+/// Order visible monitor box IDs from bottom-most to top-most (last = highest Z-order & hit priority).
+///
+/// The currently expanded folder (`open_folder`) or actively dragged/resized box (`active_box`)
+/// is raised to the top. When both exist on the same monitor and differ, `active_box` sits on top.
+fn ordered_box_ids(base_ids: &[u32], open_folder: Option<u32>, active_box: Option<u32>) -> Vec<u32> {
+    let mut order = base_ids.to_vec();
+    for top in [open_folder, active_box].into_iter().flatten() {
+        if let Some(pos) = order.iter().position(|&id| id == top) {
+            let id = order.remove(pos);
+            order.push(id);
+        }
+    }
+    order
+}
+
+/// Synchronize `kids` (children of `boxes_root`) to match `desired` bottom-to-top with minimal
+/// WinRT mutations so animations continue without flicker and already-parented visuals never hit
+/// `E_INVALIDARG`.
+fn sync_visual_order<'a>(kids: &VisualCollection, visual_of: impl Fn(u32) -> Option<&'a ContainerVisual>, current: &[u32], desired: &[u32]) -> Result<Vec<u32>> {
+    let want: Vec<u32> = desired.iter().copied().filter(|&id| visual_of(id).is_some()).collect();
+    if current == want.as_slice() {
+        return Ok(want);
+    }
+
+    // Fast path 1: one box raised to the very top (opening a folder or starting a drag/resize).
+    if current.len() == want.len() {
+        if let Some(&top) = want.last() {
+            if let Some(pos) = current.iter().position(|&id| id == top) {
+                let rest_matches = current.iter().enumerate().filter(|&(i, _)| i != pos).map(|(_, &id)| id).eq(want[..want.len() - 1].iter().copied());
+                if rest_matches {
+                    if let Some(v) = visual_of(top) {
+                        let _ = kids.Remove(v);
+                        kids.InsertAtTop(v)?;
+                        return Ok(want);
+                    }
+                }
+            }
+        }
+        // Fast path 2: former top box returning to the very bottom (closing the first folder).
+        if let Some(&bottom) = want.first() {
+            if current.last() == Some(&bottom) && current[..current.len() - 1] == want[1..] {
+                if let Some(v) = visual_of(bottom) {
+                    let _ = kids.Remove(v);
+                    kids.InsertAtBottom(v)?;
+                    return Ok(want);
+                }
+            }
+        }
+    }
+
+    // General path: keep any already-ordered bottom prefix untouched and re-append only the suffix.
+    let prefix = current.iter().zip(want.iter()).take_while(|(a, b)| a == b).count();
+    for &id in &want[prefix..] {
+        if let Some(v) = visual_of(id) {
+            let _ = kids.Remove(v);
+            kids.InsertAtTop(v)?;
+        }
+    }
+    Ok(want)
 }
 
 fn drop_slot_in_body(lx: f32, ly: f32, rect_w: f32, scroll: f32, count: usize, rtl: bool) -> usize {
@@ -106,6 +168,9 @@ impl DeskLayer {
         let target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(smooth_platform::util::hwnd(show), false)? };
         let root = c.CreateContainerVisual()?;
         root.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        let boxes_root = c.CreateContainerVisual()?;
+        boxes_root.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        root.Children()?.InsertAtTop(&boxes_root)?;
         target.SetRoot(&root)?;
         Ok(DeskLayer {
             ctx: Ctx { apps: 0, monitor: m.id, w: m.w as f32 / scale, h: m.h as f32 / scale },
@@ -118,6 +183,7 @@ impl DeskLayer {
             gfx: gfx.clone(),
             _target: target,
             root,
+            boxes_root,
             style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st), (0.0, 1.0))?,
             wall: None,
             lens: Lens::new(gfx)?,
@@ -241,7 +307,7 @@ impl DeskLayer {
             if st.cfg.desktop.enabled && !st.cfg.desktop.hidden { st.cfg.desktop.boxes.iter().filter(|b| b.monitor == self.key || (self.m.primary && b.monitor.is_empty())).collect() } else { vec![] };
 
         let want_ids: Vec<u32> = active.iter().map(|b| b.id).collect();
-        let kids = self.root.Children()?;
+        let kids = self.boxes_root.Children()?;
         self.boxes.retain(|id, s| {
             let keep = want_ids.contains(id);
             if !keep {
@@ -250,7 +316,7 @@ impl DeskLayer {
             keep
         });
         self.toys.retain(|id, _| want_ids.contains(id));
-        self.order = want_ids;
+        self.order.retain(|id| self.boxes.contains_key(id));
 
         let work = self.work_rect(st);
         let size = (self.m.w as f32, self.m.h as f32);
@@ -291,6 +357,7 @@ impl DeskLayer {
                                 }
                             }
                             self.boxes.insert(b.id, s);
+                            self.order.push(b.id);
                         }
                         Err(e) => {
                             if failed.is_ok() {
@@ -298,6 +365,15 @@ impl DeskLayer {
                             }
                         }
                     }
+                }
+            }
+        }
+        let want_order = ordered_box_ids(&want_ids, st.desk_open_folder, active_box);
+        match sync_visual_order(&kids, |id| self.boxes.get(&id).map(|s| &s.glass.root), &self.order, &want_order) {
+            Ok(synced) => self.order = synced,
+            Err(e) => {
+                if failed.is_ok() {
+                    failed = Err(e);
                 }
             }
         }
@@ -635,6 +711,7 @@ impl Drop for DeskLayer {
         self.atlas = None;
         self.boxes.clear();
         self.wall = None;
+        let _ = self.boxes_root.Children().and_then(|c| c.RemoveAll());
         let _ = self.root.Children().and_then(|c| c.RemoveAll());
         let _ = self._target.SetRoot(None);
         crate::drop::refuse(self.input);
@@ -682,6 +759,71 @@ mod tests {
         assert!(expanded.x <= 200.0 && expanded.right() >= 200.0 + FOLDER_W);
         folder.collapsed = false;
         assert_eq!(box_display_rect(&folder, work, Some(99)), rect(200.0, 200.0, FOLDER_W, FOLDER_H));
+    }
+
+    #[test]
+    fn ordered_box_ids_raises_open_folder_and_active_box_to_top() {
+        let base = [1, 2, 3];
+        assert_eq!(ordered_box_ids(&base, None, None), vec![1, 2, 3]);
+        assert_eq!(ordered_box_ids(&base, Some(1), None), vec![2, 3, 1]);
+        assert_eq!(ordered_box_ids(&base, None, Some(1)), vec![2, 3, 1]);
+        assert_eq!(ordered_box_ids(&base, Some(1), Some(1)), vec![2, 3, 1]);
+        assert_eq!(ordered_box_ids(&base, Some(1), Some(2)), vec![3, 1, 2]);
+        assert_eq!(ordered_box_ids(&base, Some(99), None), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn sync_visual_order_reorders_boxes_under_overlay_siblings() {
+        let easel = crate::ui::tests::Easel::new();
+        let c = &easel.gfx.compositor;
+        let root = c.CreateContainerVisual().unwrap();
+        let boxes_root = c.CreateContainerVisual().unwrap();
+        let held_overlay = c.CreateContainerVisual().unwrap();
+        root.Children().unwrap().InsertAtTop(&boxes_root).unwrap();
+        root.Children().unwrap().InsertAtTop(&held_overlay).unwrap();
+
+        let mut map = HashMap::new();
+        let kids = boxes_root.Children().unwrap();
+        for id in [1u32, 2, 3] {
+            let v = c.CreateContainerVisual().unwrap();
+            kids.InsertAtTop(&v).unwrap();
+            map.insert(id, v);
+        }
+
+        let child_ids = |collection: &VisualCollection, m: &HashMap<u32, ContainerVisual>| -> Vec<u32> {
+            collection
+                .into_iter()
+                .map(|vis| {
+                    let vis_raw = vis.as_raw();
+                    *m.iter().find(|(_, cv)| cv.cast::<Visual>().unwrap().as_raw() == vis_raw).unwrap().0
+                })
+                .collect()
+        };
+
+        // Open folder 1 -> moves above 2 and 3.
+        let mut order = vec![1, 2, 3];
+        order = sync_visual_order(&kids, |id| map.get(&id), &order, &[2, 3, 1]).unwrap();
+        assert_eq!(order, vec![2, 3, 1]);
+        assert_eq!(child_ids(&kids, &map), vec![2, 3, 1]);
+
+        // Close folder 1 -> restores bottom-to-top config order.
+        order = sync_visual_order(&kids, |id| map.get(&id), &order, &[1, 2, 3]).unwrap();
+        assert_eq!(order, vec![1, 2, 3]);
+        assert_eq!(child_ids(&kids, &map), vec![1, 2, 3]);
+
+        // Middle box 2 promoted while dragging -> [1, 3, 2], then restored -> [1, 2, 3].
+        order = sync_visual_order(&kids, |id| map.get(&id), &order, &[1, 3, 2]).unwrap();
+        assert_eq!(order, vec![1, 3, 2]);
+        assert_eq!(child_ids(&kids, &map), vec![1, 3, 2]);
+        order = sync_visual_order(&kids, |id| map.get(&id), &order, &[1, 2, 3]).unwrap();
+        assert_eq!(order, vec![1, 2, 3]);
+        assert_eq!(child_ids(&kids, &map), vec![1, 2, 3]);
+
+        // Overlay sibling (`held` / `SparkleBurst`) must remain above `boxes_root` on `root`.
+        let root_children: Vec<_> = root.Children().unwrap().into_iter().collect();
+        assert_eq!(root_children.len(), 2);
+        assert_eq!(root_children[0].as_raw(), boxes_root.cast::<Visual>().unwrap().as_raw());
+        assert_eq!(root_children[1].as_raw(), held_overlay.cast::<Visual>().unwrap().as_raw());
     }
 
     #[test]
