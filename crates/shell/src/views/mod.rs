@@ -259,7 +259,7 @@ pub fn radius(st: &State, what: &What, (w, h): (f32, f32)) -> f32 {
         What::Island(_) => (w.min(h) / 2.0).min(24.0),
         What::DesktopBox(id) => {
             if st.cfg.desktop.boxes.iter().any(|b| b.id == *id && b.mode == smooth_core::desktop::BoxMode::Folder && st.desk_open_folder != Some(*id)) {
-                22.0
+                26.0
             } else {
                 18.0
             }

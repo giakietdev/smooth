@@ -195,8 +195,8 @@ fn draw_folder_tile(ui: &mut Ui, b: &DesktopBox, id: u32, accent: Color) {
         ui.p.stroke(full.inset(1.0, 1.0), (rad - 1.0).max(0.0), 2.0, accent);
     }
 
-    let grid_box = rect(full.cx() - 44.0, full.y + 12.0, 88.0, 88.0);
-    let grid_rad = 16.0;
+    let grid_box = rect(full.cx() - 55.0, full.y + 14.0, 110.0, 110.0);
+    let grid_rad = 20.0;
     if ui.c.edge.is_some() {
         ui.plate(grid_box, grid_rad, ui.c.card);
     } else {
@@ -206,10 +206,10 @@ fn draw_folder_tile(ui: &mut Ui, b: &DesktopBox, id: u32, accent: Color) {
     }
 
     if b.items.is_empty() {
-        ui.p.icon(g::ADD, grid_box, 20.0, ui.c.faint);
+        ui.p.icon(g::ADD, grid_box, 24.0, ui.c.faint);
     } else {
-        let inner = grid_box.inset(8.0, 8.0);
-        let gap = 6.0;
+        let inner = grid_box.inset(9.0, 9.0);
+        let gap = 8.0;
         let cell = (inner.w - gap) / 2.0;
         for (i, item) in b.items.iter().take(4).enumerate() {
             let r = rect(inner.x + (i % 2) as f32 * (cell + gap), inner.y + (i / 2) as f32 * (cell + gap), cell, cell);
@@ -217,25 +217,25 @@ fn draw_folder_tile(ui: &mut Ui, b: &DesktopBox, id: u32, accent: Color) {
                 DesktopItem::App { id: app_id } => IconRef::App(app_id.clone()),
                 DesktopItem::Path { path, .. } => IconRef::File(path.clone()),
             };
-            ui.picture(&icon, r.center(28.0, 28.0));
+            ui.picture(&icon, r.center(38.0, 38.0));
         }
         if b.items.len() > 4 {
             let more = format!("+{}", b.items.len() - 4);
-            let bw = (ui.p.measure(&more, 9.5, 700).ceil() + 8.0).max(20.0);
-            let badge = rect(grid_box.right() - bw - 3.0, grid_box.bottom() - 16.0 - 3.0, bw, 16.0);
+            let bw = (ui.p.measure(&more, 10.5, 700).ceil() + 9.0).max(22.0);
+            let badge = rect(grid_box.right() - bw - 4.0, grid_box.bottom() - 18.0 - 4.0, bw, 18.0);
             if ui.c.edge.is_some() {
-                ui.plate(badge, 8.0, ui.c.card);
-                ui.center(&more, badge, 9.5, 700, ui.c.text);
+                ui.plate(badge, 9.0, ui.c.card);
+                ui.center(&more, badge, 10.5, 700, ui.c.text);
             } else {
-                ui.p.fill(badge, 8.0, accent);
-                ui.center(&more, badge, 9.5, 700, ui.c.on_accent);
+                ui.p.fill(badge, 9.0, accent);
+                ui.center(&more, badge, 10.5, 700, ui.c.on_accent);
             }
         }
     }
 
     let title = if b.title.trim().is_empty() { desk_text("Folder", "Thư mục") } else { b.title.as_str() };
-    let title_r = rect(full.x + 8.0, grid_box.bottom() + 7.0, (full.w - 16.0).max(1.0), 22.0);
-    ui.center(title, title_r, 12.5, 600, ui.c.text);
+    let title_r = rect(full.x + 10.0, grid_box.bottom() + 8.0, (full.w - 20.0).max(1.0), 24.0);
+    ui.center(title, title_r, 13.5, 600, ui.c.text);
 
     let s = ui.spot(full.inset(2.0, 2.0), title, (rad - 2.0).max(0.0), Act::DesktopToggleFolder(id));
     s.alt = Act::Open(What::Menu(Menu::DesktopBox(id)));

@@ -318,7 +318,7 @@ impl DeskLayer {
         }
 
         let compact_folder = b.mode == BoxMode::Folder && !is_open_folder;
-        let (dip_size, anchor_x, overhang_dip) = if compact_folder { (44.0, 0.5, 38.0) } else { (54.0, 0.5, 48.0) };
+        let (dip_size, anchor_x, overhang_dip) = if compact_folder { (52.0, 0.5, 45.0) } else { (54.0, 0.5, 48.0) };
         let min_y_px = (2.0 * self.scale).round();
         let buddy_visible = !(b.mode == BoxMode::Fence && b.collapsed);
         let key = normalize_buddy(&b.buddy);
