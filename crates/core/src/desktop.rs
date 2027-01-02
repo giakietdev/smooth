@@ -15,6 +15,7 @@ pub const MIN_W: f32 = 216.0;
 pub const MIN_H: f32 = 168.0;
 pub const FOLDER_W: f32 = 148.0;
 pub const FOLDER_H: f32 = 164.0;
+pub const FOLDER_GAP: f32 = 12.0;
 pub const DEFAULT_FOLDER_GRID: u8 = 2;
 pub const TILE_W: f32 = 88.0;
 pub const TILE_H: f32 = 92.0;
@@ -340,23 +341,127 @@ pub fn folder_rect(b: &DesktopBox, work: Rect) -> Rect {
     rect(x, y, w, h)
 }
 
-/// Spring-unfolded folder bounds sized `(b.w.max(DEFAULT_W), b.h.max(DEFAULT_H))`,
-/// centered around `folder_rect(b, work)` and clamped 100% inside `work`.
-pub fn expanded_folder_rect(b: &DesktopBox, work: Rect) -> Rect {
+/// Auto-fitted expanded folder dimensions `(w, h)` in DIP based on `item_count`.
+///
+/// Decoupled from `DesktopBox.{w, h}` so folders expand tightly without wasted blank cells:
+/// `0` -> empty drop prompt, `1..=2` -> 2×1, `3` -> 3×1, `4` -> 2×2, `5..=6` -> 3×2,
+/// `7..=8` -> 4×2, `9` -> 3×3, `10+` -> 4×3 (scrollable beyond 12 items).
+pub fn expanded_folder_size(item_count: usize) -> (f32, f32) {
+    if item_count == 0 {
+        return (248.0, 176.0);
+    }
+    let (cols, rows) = match item_count {
+        1..=2 => (2usize, 1usize),
+        3 => (3, 1),
+        4 => (2, 2),
+        5..=6 => (3, 2),
+        7..=8 => (4, 2),
+        9 => (3, 3),
+        _ => (4, 3),
+    };
+    let w = match cols {
+        2 => 224.0,
+        3 => 292.0,
+        _ => 380.0,
+    };
+    let h = (HEADER_H + 2.0 * BODY_PAD + rows as f32 * TILE_H).max(MIN_H);
+    (w, h)
+}
+
+/// Intersection area in DIP² between two rectangles (`0.0` when disjoint or touching).
+pub fn rect_overlap_area(a: Rect, b: Rect) -> f32 {
+    let ox = (a.right().min(b.right()) - a.x.max(b.x)).max(0.0);
+    let oy = (a.bottom().min(b.bottom()) - a.y.max(b.y)).max(0.0);
+    ox * oy
+}
+
+/// Shortest Euclidean distance in DIP between edges of `a` and `b` (`0.0` when overlapping or touching).
+pub fn rect_edge_distance(a: Rect, b: Rect) -> f32 {
+    let dx = (a.x.max(b.x) - a.right().min(b.right())).max(0.0);
+    let dy = (a.y.max(b.y) - a.bottom().min(b.bottom())).max(0.0);
+    dx.hypot(dy)
+}
+
+/// Spring-unfolded folder bounds auto-fitted to `b.items.len()`, anchored toward free space away
+/// from `others` (leaving a breathing gap of `FOLDER_GAP` when possible), and clamped 100% inside `work`.
+pub fn smart_expanded_folder_rect(b: &DesktopBox, others: &[Rect], work: Rect) -> Rect {
     let anchor = folder_rect(b, work);
     let wx = if work.x.is_finite() { work.x } else { 0.0 };
     let wy = if work.y.is_finite() { work.y } else { 0.0 };
-    let raw_w = if b.w.is_finite() { b.w.max(DEFAULT_W) } else { DEFAULT_W };
-    let raw_h = if b.h.is_finite() { b.h.max(DEFAULT_H) } else { DEFAULT_H };
+    let (raw_w, raw_h) = expanded_folder_size(b.items.len());
     let ww = if work.w.is_finite() { work.w.max(0.0) } else { raw_w };
     let wh = if work.h.is_finite() { work.h.max(0.0) } else { raw_h };
     let w = raw_w.min(ww).round().min(ww);
     let h = raw_h.min(wh).round().min(wh);
     let max_x = (wx + ww - w).max(wx);
     let max_y = (wy + wh - h).max(wy);
-    let x = (anchor.cx() - w / 2.0).round().clamp(wx, max_x);
-    let y = (anchor.cy() - h / 2.0).round().clamp(wy, max_y);
-    rect(x, y, w, h)
+    let clamp_pos = |x: f32, y: f32| rect(x.round().clamp(wx, max_x), y.round().clamp(wy, max_y), w, h);
+
+    let centered = clamp_pos(anchor.cx() - w / 2.0, anchor.cy() - h / 2.0);
+    if others.is_empty() {
+        return centered;
+    }
+
+    let mut xs = vec![anchor.cx() - w / 2.0, anchor.x, anchor.right() - w];
+    let mut ys = vec![anchor.cy() - h / 2.0, anchor.y, anchor.bottom() - h];
+    let max_nudge = 24.0;
+    for &o in others {
+        let right_clear = o.right() + FOLDER_GAP;
+        if right_clear >= anchor.x - (w - anchor.w).max(0.0) && right_clear <= anchor.x + max_nudge {
+            xs.push(right_clear);
+        }
+        let left_clear = o.x - FOLDER_GAP - w;
+        if left_clear <= anchor.right() - w + (w - anchor.w).max(0.0) && left_clear >= anchor.right() - w - max_nudge {
+            xs.push(left_clear);
+        }
+        let down_clear = o.bottom() + FOLDER_GAP;
+        if down_clear >= anchor.y - (h - anchor.h).max(0.0) && down_clear <= anchor.y + max_nudge {
+            ys.push(down_clear);
+        }
+        let up_clear = o.y - FOLDER_GAP - h;
+        if up_clear <= anchor.bottom() - h + (h - anchor.h).max(0.0) && up_clear >= anchor.bottom() - h - max_nudge {
+            ys.push(up_clear);
+        }
+    }
+
+    let anchor_area = (anchor.w * anchor.h).max(1.0);
+    let score = |cand: Rect| -> (u64, u64, u64, u64) {
+        let overlap: f32 = others.iter().map(|&o| rect_overlap_area(cand, o)).sum();
+        let crowded: f32 = others
+            .iter()
+            .map(|&o| {
+                let padded = rect(o.x - FOLDER_GAP, o.y - FOLDER_GAP, o.w + 2.0 * FOLDER_GAP, o.h + 2.0 * FOLDER_GAP);
+                rect_overlap_area(cand, padded)
+            })
+            .sum();
+        let deficit = (anchor_area - rect_overlap_area(cand, anchor)).max(0.0);
+        let dist = (cand.cx() - centered.cx()).hypot(cand.cy() - centered.cy());
+        (overlap.round() as u64, crowded.round() as u64, deficit.round() as u64, (dist * 10.0).round() as u64)
+    };
+
+    let mut best = centered;
+    let mut best_score = score(centered);
+    for &x in &xs {
+        for &y in &ys {
+            let cand = clamp_pos(x, y);
+            // Keep the expanded folder anchored to its tile so it never teleports away.
+            if rect_overlap_area(cand, anchor) < anchor_area * 0.5 {
+                continue;
+            }
+            let s = score(cand);
+            if s < best_score {
+                best = cand;
+                best_score = s;
+            }
+        }
+    }
+    best
+}
+
+/// Spring-unfolded folder bounds auto-fitted to `b.items.len()`, centered around `folder_rect(b, work)`
+/// and clamped 100% inside `work`.
+pub fn expanded_folder_rect(b: &DesktopBox, work: Rect) -> Rect {
+    smart_expanded_folder_rect(b, &[], work)
 }
 
 /// Pick a non-overlapping staggered starting rectangle on `monitor` within `work`.
@@ -883,8 +988,7 @@ buddy = "MOCHI"
             assert_within(f, name);
 
             let e = expanded_folder_rect(&b, work);
-            let exp_w = if w.is_finite() { w.max(DEFAULT_W) } else { DEFAULT_W };
-            let exp_h = if h.is_finite() { h.max(DEFAULT_H) } else { DEFAULT_H };
+            let (exp_w, exp_h) = expanded_folder_size(b.items.len());
             assert_eq!((e.w, e.h), (exp_w, exp_h), "{name} expanded size");
             assert_within(e, name);
             assert!(e.x <= f.x && e.right() >= f.right() && e.y <= f.y && e.bottom() >= f.bottom(), "{name}: expanded {e:?} must enclose folder {f:?}");
@@ -897,6 +1001,48 @@ buddy = "MOCHI"
         let e = expanded_folder_rect(&b, tiny);
         assert_eq!(f, tiny);
         assert_eq!(e, tiny);
+    }
+
+    #[test]
+    fn expanded_folder_size_fits_item_counts_tightly() {
+        let cases = [(0usize, 2usize, 1usize), (1, 2, 1), (2, 2, 1), (3, 3, 1), (4, 2, 2), (5, 3, 2), (6, 3, 2), (7, 4, 2), (8, 4, 2), (9, 3, 3), (10, 4, 3), (12, 4, 3), (20, 4, 3)];
+        for (count, want_cols, want_rows) in cases {
+            let (w, h) = expanded_folder_size(count);
+            assert!(w >= FOLDER_W && h >= FOLDER_H, "count={count} size ({w},{h}) must enclose compact tile");
+            assert_eq!(grid_cols(w - 2.0 * BODY_PAD), want_cols, "count={count} grid columns");
+            let body_h = h - HEADER_H - 2.0 * BODY_PAD;
+            if count > 0 {
+                assert!(body_h >= want_rows as f32 * TILE_H, "count={count} body_h={body_h} must fit {want_rows} rows");
+            }
+        }
+        // 4 items -> compact 2x2 without wasted empty cells.
+        assert_eq!(expanded_folder_size(4), (224.0, 250.0));
+    }
+
+    #[test]
+    fn smart_expanded_folder_rect_anchors_away_from_neighbors() {
+        let work = rect(0.0, 0.0, 1920.0, 1032.0);
+        let items: Vec<DesktopItem> = (0..4).map(|i| DesktopItem::App { id: format!("app.{i}") }).collect();
+
+        // Neighbor on the left (like Khung 1 left of Khung 2) -> expands right with zero overlap.
+        let left_box = rect(100.0, 200.0, FOLDER_W, FOLDER_H);
+        let right_folder = DesktopBox { id: 2, x: 260.0, y: 200.0, mode: BoxMode::Folder, items: items.clone(), ..Default::default() };
+        let expanded = smart_expanded_folder_rect(&right_folder, &[left_box], work);
+        assert_eq!((expanded.w, expanded.h), expanded_folder_size(4));
+        assert_eq!(rect_overlap_area(expanded, left_box), 0.0, "must not overlap left neighbor");
+        assert!(expanded.x >= left_box.right() + FOLDER_GAP, "keeps breathing gap from left neighbor: {expanded:?}");
+
+        // Neighbor on the right -> expands left with zero overlap.
+        let right_box = rect(460.0, 200.0, FOLDER_W, FOLDER_H);
+        let left_folder = DesktopBox { id: 1, x: 300.0, y: 200.0, mode: BoxMode::Folder, items: items.clone(), ..Default::default() };
+        let expanded_left = smart_expanded_folder_rect(&left_folder, &[right_box], work);
+        assert_eq!(rect_overlap_area(expanded_left, right_box), 0.0, "must not overlap right neighbor");
+        assert!(expanded_left.right() <= right_box.x - FOLDER_GAP, "keeps breathing gap from right neighbor: {expanded_left:?}");
+
+        // Isolated folder -> stays centered on its tile.
+        let centered = smart_expanded_folder_rect(&right_folder, &[], work);
+        let anchor = folder_rect(&right_folder, work);
+        assert!((centered.cx() - anchor.cx()).abs() <= 1.0 && (centered.cy() - anchor.cy()).abs() <= 1.0);
     }
 
     #[test]

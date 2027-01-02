@@ -115,7 +115,7 @@ pub fn desk_text_for(code: &str, en: &'static str, vi: &'static str) -> &'static
 pub fn size(st: &State, id: u32) -> (f32, f32) {
     match st.cfg.desktop.boxes.iter().find(|b| b.id == id) {
         Some(b) if b.mode == BoxMode::Folder && st.desk_open_folder != Some(id) => (FOLDER_W, FOLDER_H),
-        Some(b) if b.mode == BoxMode::Folder => (b.w.max(DEFAULT_W), b.h.max(DEFAULT_H)),
+        Some(b) if b.mode == BoxMode::Folder => smooth_core::desktop::expanded_folder_size(b.items.len()),
         Some(b) => (b.w.max(MIN_W), if b.collapsed { HEADER_H } else { b.h.max(MIN_H) }),
         None => (DEFAULT_W, DEFAULT_H),
     }
@@ -330,7 +330,7 @@ pub fn draw_box(ui: &mut Ui, id: u32) {
         return;
     }
 
-    if !ui.st.cfg.desktop.locked {
+    if !ui.st.cfg.desktop.locked && !is_open_folder {
         let grip_col = if ui.c.edge.is_some() { ui.c.faint } else { ui.c.faint.alpha(ui.c.faint.a * 0.72) };
         for (dx, dy) in [(6.0, 6.0), (10.5, 6.0), (6.0, 10.5)] {
             ui.p.circle(full.right() - dx, full.bottom() - dy, 1.1, grip_col);
@@ -809,11 +809,12 @@ mod tests {
         assert!(matches!(grid3.spots[0].act, Act::DesktopToggleFolder(14)));
         assert_eq!(st.wanted.borrow().len(), 9, "3x3 compact folder previews up to 9 items");
 
-        // Unfolded folder shows full body grid and fold button emits DesktopToggleFolder(12).
+        // Unfolded folder shows auto-fitted body grid and fold button emits DesktopToggleFolder(12).
         st.desk_open_folder = Some(12);
         st.desk_hovered_box = Some(12);
-        assert_eq!(size(&st, 12), (DEFAULT_W, DEFAULT_H));
-        let open = easel.draw(&st, crate::ui::tests::screen(1080.0), (DEFAULT_W, DEFAULT_H), |ui| draw_box(ui, 12));
+        let exp = smooth_core::desktop::expanded_folder_size(6);
+        assert_eq!(size(&st, 12), exp);
+        let open = easel.draw(&st, crate::ui::tests::screen(1080.0), exp, |ui| draw_box(ui, 12));
         assert!(open.spots.iter().any(|s| matches!(s.act, Act::DesktopToggleFolder(12))), "unfolded folder header button folds back");
         let (body_rect, body_h) = open.body.expect("unfolded folder has scrollable body");
         let body_out = easel.draw(&st, crate::ui::tests::screen(1080.0), (body_rect.w, body_h), |ui| body_box(ui, 12));

@@ -5,19 +5,23 @@ use crate::surface::{px, Cx, Place, Poke, Surface};
 use crate::ui::{Ctx, Spot};
 use crate::views;
 use crate::win;
+use smooth_compose::glass::fade;
 use smooth_compose::parts::Lens;
 use smooth_compose::play::Held;
 use smooth_compose::toy3d::{BuddyRig, CardSheen, Reaction, SparkleAtlas, SparkleBurst};
 use smooth_compose::{Backdrop, Bitmap, Gfx, GlassStyle, Layer};
 use smooth_core::config::Edge;
-use smooth_core::desktop::{clamp_box, expanded_folder_rect, folder_rect, grid_cols, normalize_buddy, slot_at, BoxMode, DesktopBox, BODY_PAD, HEADER_H, MIN_W, TILE_W};
+use smooth_core::desktop::{
+    clamp_box, expanded_folder_rect, folder_rect, grid_cols, normalize_buddy, rect_edge_distance, rect_overlap_area, slot_at, smart_expanded_folder_rect, BoxMode, DesktopBox, BODY_PAD, HEADER_H,
+    MIN_W, TILE_W,
+};
 use smooth_core::{rect, Rect};
 use smooth_motion::Motion;
 use smooth_platform::util::Monitor;
 use smooth_platform::wins::DeskZOrder;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
@@ -57,6 +61,37 @@ struct ToyVisuals {
     was_open_folder: bool,
 }
 
+/// Cached expanded folder bounds locked while open so dragging/hovering never causes layout jitter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OpenFolderLayout {
+    id: u32,
+    items: usize,
+    anchor_pos: (f32, f32),
+    work: Rect,
+    rect: Rect,
+}
+
+/// Local Focus opacity for a box when a folder is open on the same monitor.
+///
+/// Overlapped siblings dim strongly (`0.22`), nearby boxes within `120 DIP` soften (`0.62`),
+/// distant boxes stay vivid (`1.0`), and dragging an icon or High Contrast restores `1.0`.
+fn local_focus_opacity(box_id: u32, box_rect: Rect, open: Option<(u32, Rect)>, dragging: bool, high_contrast: bool) -> f32 {
+    if high_contrast || dragging {
+        return 1.0;
+    }
+    let Some((open_id, open_rect)) = open else { return 1.0 };
+    if box_id == open_id {
+        return 1.0;
+    }
+    if rect_overlap_area(open_rect, box_rect) > 0.0 {
+        0.22
+    } else if rect_edge_distance(open_rect, box_rect) <= 120.0 {
+        0.62
+    } else {
+        1.0
+    }
+}
+
 pub struct DeskLayer {
     pub m: Monitor,
     pub key: String,
@@ -73,6 +108,13 @@ pub struct DeskLayer {
     wall: Option<Layer>,
     lens: Lens,
     pub boxes: HashMap<u32, Surface>,
+    /// Per-box wrapper visual under `boxes_root` owning Local Focus opacity without conflicting with `Glass::root`.
+    focus_roots: HashMap<u32, ContainerVisual>,
+    focus_opacity: HashMap<u32, f32>,
+    open_layout: Option<OpenFolderLayout>,
+    focus_open: Option<(u32, Rect)>,
+    focus_high_contrast: bool,
+    focus_reduced: bool,
     toys: HashMap<u32, ToyVisuals>,
     atlas: Option<SparkleAtlas>,
     bursts: Vec<SparkleBurst>,
@@ -188,6 +230,12 @@ impl DeskLayer {
             wall: None,
             lens: Lens::new(gfx)?,
             boxes: HashMap::new(),
+            focus_roots: HashMap::new(),
+            focus_opacity: HashMap::new(),
+            open_layout: None,
+            focus_open: None,
+            focus_high_contrast: false,
+            focus_reduced: false,
             toys: HashMap::new(),
             atlas: None,
             bursts: vec![],
@@ -282,6 +330,11 @@ impl DeskLayer {
             let _ = s.glass.settle();
             let _ = s.page.settle(self.scale);
         }
+        for (id, wrapper) in &self.focus_roots {
+            if let Some(&op) = self.focus_opacity.get(id) {
+                let _ = fade(wrapper, None, op, Duration::ZERO, Duration::ZERO);
+            }
+        }
         for toy in self.toys.values() {
             if let Some((_, _, _, rig)) = &toy.buddy {
                 let _ = rig.settle();
@@ -308,24 +361,42 @@ impl DeskLayer {
 
         let want_ids: Vec<u32> = active.iter().map(|b| b.id).collect();
         let kids = self.boxes_root.Children()?;
-        self.boxes.retain(|id, s| {
+        self.boxes.retain(|id, _| want_ids.contains(id));
+        self.focus_roots.retain(|id, wrapper| {
             let keep = want_ids.contains(id);
             if !keep {
-                let _ = kids.Remove(&s.glass.root);
+                let _ = wrapper.Children().and_then(|c| c.RemoveAll());
+                let _ = kids.Remove(&*wrapper);
             }
             keep
         });
+        self.focus_opacity.retain(|id, _| want_ids.contains(id));
         self.toys.retain(|id, _| want_ids.contains(id));
         self.order.retain(|id| self.boxes.contains_key(id));
 
         let work = self.work_rect(st);
+        let open_folder_box = st.desk_open_folder.and_then(|oid| active.iter().copied().find(|b| b.id == oid && b.mode == BoxMode::Folder));
+        let open_rect = if let Some(b) = open_folder_box {
+            let anchor_pos = (b.x, b.y);
+            let cached = self.open_layout.filter(|l| l.id == b.id && l.items == b.items.len() && l.anchor_pos == anchor_pos && l.work == work).map(|l| l.rect);
+            let r = cached.unwrap_or_else(|| {
+                let others: Vec<Rect> = active.iter().filter(|o| o.id != b.id).map(|o| box_display_rect(o, work, None)).collect();
+                smart_expanded_folder_rect(b, &others, work)
+            });
+            self.open_layout = Some(OpenFolderLayout { id: b.id, items: b.items.len(), anchor_pos, work, rect: r });
+            Some((b.id, r))
+        } else {
+            self.open_layout = None;
+            None
+        };
+
         let size = (self.m.w as f32, self.m.h as f32);
         let mut failed = Ok(());
         {
             let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
             for b in &active {
-                let is_open_folder = b.mode == BoxMode::Folder && st.desk_open_folder == Some(b.id);
-                let r = box_display_rect(b, work, st.desk_open_folder);
+                let is_open_folder = open_rect.is_some_and(|(oid, _)| oid == b.id);
+                let r = if is_open_folder { open_rect.unwrap().1 } else { box_display_rect(b, work, None) };
                 let what = What::DesktopBox(b.id);
                 if let Some(s) = self.boxes.get_mut(&b.id) {
                     let was_open = self.toys.get(&b.id).is_some_and(|t| t.was_open_folder);
@@ -350,14 +421,26 @@ impl DeskLayer {
                 } else {
                     match Surface::new(&cx, &self.style, size, &what, r, (0.5, 0.0)) {
                         Ok(s) => {
-                            let res = kids.InsertAtTop(&s.glass.root).and_then(|_| s.glass.show());
-                            if let Err(e) = res {
-                                if failed.is_ok() {
-                                    failed = Err(e);
+                            let res = self.gfx.compositor.CreateContainerVisual().and_then(|wrapper| {
+                                wrapper.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+                                wrapper.Children()?.InsertAtTop(&s.glass.root)?;
+                                kids.InsertAtTop(&wrapper)?;
+                                s.glass.show()?;
+                                Ok(wrapper)
+                            });
+                            match res {
+                                Ok(wrapper) => {
+                                    self.focus_roots.insert(b.id, wrapper);
+                                    self.focus_opacity.insert(b.id, 1.0);
+                                    self.boxes.insert(b.id, s);
+                                    self.order.push(b.id);
+                                }
+                                Err(e) => {
+                                    if failed.is_ok() {
+                                        failed = Err(e);
+                                    }
                                 }
                             }
-                            self.boxes.insert(b.id, s);
-                            self.order.push(b.id);
                         }
                         Err(e) => {
                             if failed.is_ok() {
@@ -369,7 +452,7 @@ impl DeskLayer {
             }
         }
         let want_order = ordered_box_ids(&want_ids, st.desk_open_folder, active_box);
-        match sync_visual_order(&kids, |id| self.boxes.get(&id).map(|s| &s.glass.root), &self.order, &want_order) {
+        match sync_visual_order(&kids, |id| self.focus_roots.get(&id), &self.order, &want_order) {
             Ok(synced) => self.order = synced,
             Err(e) => {
                 if failed.is_ok() {
@@ -377,6 +460,11 @@ impl DeskLayer {
                 }
             }
         }
+        self.focus_open = open_rect;
+        self.focus_high_contrast = st.pal.edge.is_some();
+        self.focus_reduced = motion.reduced;
+        let dragging = self.held.is_some() || st.desk_drop.is_some();
+        self.apply_focus_opacity(dragging, false);
         for b in &active {
             let is_open_folder = b.mode == BoxMode::Folder && st.desk_open_folder == Some(b.id);
             self.sync_toy(b, st, is_open_folder);
@@ -385,6 +473,30 @@ impl DeskLayer {
         let was_shown = self.shown;
         self.mask(st);
         failed.map(|()| !was_shown && self.shown)
+    }
+
+    fn apply_focus_opacity(&mut self, dragging: bool, fast_restore: bool) {
+        let ids: Vec<u32> = self.order.clone();
+        for id in ids {
+            let (Some(s), Some(wrapper)) = (self.boxes.get(&id), self.focus_roots.get(&id)) else { continue };
+            let target = local_focus_opacity(id, s.rect, self.focus_open, dragging, self.focus_high_contrast);
+            let prev = self.focus_opacity.get(&id).copied().unwrap_or(1.0);
+            if (prev - target).abs() <= 0.005 {
+                continue;
+            }
+            let dur = if self.focus_reduced {
+                Duration::ZERO
+            } else if target < prev {
+                Duration::from_millis(140)
+            } else if fast_restore {
+                Duration::from_millis(75)
+            } else {
+                Duration::from_millis(160)
+            };
+            if fade(wrapper, None, target, dur, Duration::ZERO).is_ok() {
+                self.focus_opacity.insert(id, target);
+            }
+        }
     }
 
     fn sync_toy(&mut self, b: &DesktopBox, st: &State, is_open_folder: bool) {
@@ -509,9 +621,9 @@ impl DeskLayer {
             let Some(s) = self.boxes.get(id) else { continue };
             if let Some((lx, ly)) = s.local(x, y) {
                 let b = st.cfg.desktop.boxes.iter().find(|b| b.id == *id);
-                let compact_folder = b.is_some_and(|b| b.mode == BoxMode::Folder && st.desk_open_folder != Some(*id));
+                let is_folder = b.is_some_and(|b| b.mode == BoxMode::Folder);
                 let collapsed = b.is_some_and(|b| b.mode == BoxMode::Fence && b.collapsed);
-                if !st.cfg.desktop.locked && !collapsed && !compact_folder && lx >= s.rect.w - RESIZE_GRIP && ly >= s.rect.h - RESIZE_GRIP {
+                if !st.cfg.desktop.locked && !collapsed && !is_folder && lx >= s.rect.w - RESIZE_GRIP && ly >= s.rect.h - RESIZE_GRIP {
                     return Some((*id, DeskZone::ResizeSe));
                 }
                 if let Some(place) = s.page.hit(lx, ly) {
@@ -666,6 +778,8 @@ impl DeskLayer {
             let v = Held::new(&self.gfx, b, (w, h), (w / 2.0, h * 0.5), k, motion.follow())?;
             self.root.Children()?.InsertAtTop(&v.root)?;
             self.held = Some(v);
+            self.focus_reduced = motion.reduced;
+            self.apply_focus_opacity(true, true);
         }
         if let Some(v) = &self.held {
             v.at(x as f32, y as f32)?;
@@ -676,6 +790,7 @@ impl DeskLayer {
     pub fn let_go(&mut self) {
         if let Some(v) = self.held.take() {
             let _ = self.root.Children().and_then(|c| c.Remove(&v.root));
+            self.apply_focus_opacity(false, false);
         }
     }
 
@@ -705,10 +820,18 @@ impl DeskLayer {
 impl Drop for DeskLayer {
     fn drop(&mut self) {
         // Detach and release WinRT compositor visuals/animations before disconnecting the desktop target and HWNDs.
+        self.focus_open = None;
         self.bursts.clear();
-        self.let_go();
+        if let Some(v) = self.held.take() {
+            let _ = self.root.Children().and_then(|c| c.Remove(&v.root));
+        }
         self.toys.clear();
         self.atlas = None;
+        for wrapper in self.focus_roots.values() {
+            let _ = wrapper.Children().and_then(|c| c.RemoveAll());
+        }
+        self.focus_roots.clear();
+        self.focus_opacity.clear();
         self.boxes.clear();
         self.wall = None;
         let _ = self.boxes_root.Children().and_then(|c| c.RemoveAll());
@@ -755,10 +878,28 @@ mod tests {
         let mut folder = DesktopBox { id: 2, x: 200.0, y: 200.0, w: 340.0, h: 280.0, collapsed: true, mode: BoxMode::Folder, ..Default::default() };
         assert_eq!(box_display_rect(&folder, work, None), rect(200.0, 200.0, FOLDER_W, FOLDER_H), "folder ignores collapsed flag");
         let expanded = box_display_rect(&folder, work, Some(2));
-        assert_eq!((expanded.w, expanded.h), (340.0, 280.0));
+        assert_eq!((expanded.w, expanded.h), smooth_core::desktop::expanded_folder_size(0));
         assert!(expanded.x <= 200.0 && expanded.right() >= 200.0 + FOLDER_W);
         folder.collapsed = false;
         assert_eq!(box_display_rect(&folder, work, Some(99)), rect(200.0, 200.0, FOLDER_W, FOLDER_H));
+    }
+
+    #[test]
+    fn local_focus_opacity_dims_by_distance_and_restores_on_drag_or_hc() {
+        let open_r = rect(260.0, 200.0, 224.0, 250.0);
+        let open = Some((2u32, open_r));
+        let overlapped = rect(140.0, 200.0, 148.0, 164.0);
+        let nearby = rect(100.0, 200.0, 148.0, 164.0); // 12 DIP gap <= 120 DIP
+        let distant = rect(900.0, 200.0, 148.0, 164.0);
+
+        assert_eq!(local_focus_opacity(2, open_r, open, false, false), 1.0);
+        assert_eq!(local_focus_opacity(1, overlapped, open, false, false), 0.22);
+        assert_eq!(local_focus_opacity(3, nearby, open, false, false), 0.62);
+        assert_eq!(local_focus_opacity(4, distant, open, false, false), 1.0);
+        // Dragging an icon or High Contrast restores full visibility immediately.
+        assert_eq!(local_focus_opacity(1, overlapped, open, true, false), 1.0);
+        assert_eq!(local_focus_opacity(1, overlapped, open, false, true), 1.0);
+        assert_eq!(local_focus_opacity(1, overlapped, None, false, false), 1.0);
     }
 
     #[test]
