@@ -85,6 +85,12 @@ pub struct Sampler {
     disks: Vec<Disk>,
 }
 
+/// Total physical RAM in bytes reported by Windows, or `0` if the query fails.
+pub fn total_memory_bytes() -> u64 {
+    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    unsafe { GlobalMemoryStatusEx(&mut m).ok().map_or(0, |()| m.ullTotalPhys) }
+}
+
 fn ft(t: FILETIME) -> u64 {
     (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64
 }

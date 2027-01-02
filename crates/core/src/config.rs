@@ -1484,6 +1484,38 @@ impl Config {
         }
         c
     }
+    /// Physical RAM ceiling (8.5 GiB) below which a fresh install defaults to wallpaper glass.
+    pub const LOW_RAM_LIMIT: u64 = 8 * 1024 * 1024 * 1024 + 512 * 1024 * 1024;
+
+    /// Whether the low-spec / 8 GB RAM preset is currently active.
+    pub fn is_light_mode(&self) -> bool {
+        self.look.glass == Glass::Wallpaper && self.look.saving == Saving::Always && self.look.shadows == 0.0 && !self.bar.magnify && self.bar.previews == Previews::Never
+    }
+    /// Apply the low-spec / 8 GB RAM preset without touching theme, pins, or desktop boxes.
+    pub fn apply_light_mode(&mut self) {
+        self.look.glass = Glass::Wallpaper;
+        self.look.saving = Saving::Always;
+        self.look.shadows = 0.0;
+        self.bar.magnify = false;
+        self.bar.previews = Previews::Never;
+    }
+    /// Restore only the fields touched by `apply_light_mode` back to their defaults.
+    pub fn restore_balanced_look(&mut self) {
+        let look = Look::default();
+        let bar = Bar::default();
+        self.look.glass = look.glass;
+        self.look.saving = look.saving;
+        self.look.shadows = look.shadows;
+        self.bar.magnify = bar.magnify;
+        self.bar.previews = bar.previews;
+    }
+    /// On a fresh install (`config.toml` not yet written) of an <= 8 GB machine, start with
+    /// wallpaper glass so DWM does not run live backdrop blur passes over shared iGPU memory.
+    pub fn apply_first_run_ram_hint(&mut self, total_ram_bytes: u64) {
+        if total_ram_bytes > 0 && total_ram_bytes <= Self::LOW_RAM_LIMIT {
+            self.look.glass = Glass::Wallpaper;
+        }
+    }
     pub fn load(path: &Path) -> Config {
         let Some(t) = crate::store::read(path) else { return Config::default() };
         if t.parse::<toml::Table>().is_err() {
@@ -1504,6 +1536,56 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn light_mode_preset_round_trips_and_preserves_user_choices() {
+        let mut c = Config::default();
+        c.look.theme = Theme::Dark;
+        c.look.accent = "#7aa2f7".into();
+        c.bar.pins = Some(vec!["vscode".into()]);
+        assert!(!c.is_light_mode());
+
+        c.apply_light_mode();
+        assert!(c.is_light_mode());
+        assert_eq!(c.look.glass, Glass::Wallpaper);
+        assert_eq!(c.look.saving, Saving::Always);
+        assert_eq!(c.look.shadows, 0.0);
+        assert!(!c.bar.magnify);
+        assert_eq!(c.bar.previews, Previews::Never);
+        // Unrelated user preferences stay intact.
+        assert_eq!(c.look.theme, Theme::Dark);
+        assert_eq!(c.look.accent, "#7aa2f7");
+        assert_eq!(c.bar.pins, Some(vec!["vscode".into()]));
+
+        c.restore_balanced_look();
+        assert!(!c.is_light_mode());
+        assert_eq!(c.look.glass, Glass::Live);
+        assert_eq!(c.look.saving, Saving::Windows);
+        assert_eq!(c.look.shadows, 100.0);
+        assert!(c.bar.magnify);
+        assert_eq!(c.bar.previews, Previews::Always);
+        assert_eq!(c.look.theme, Theme::Dark);
+        assert_eq!(c.bar.pins, Some(vec!["vscode".into()]));
+    }
+
+    #[test]
+    fn first_run_ram_hint_switches_low_ram_hosts_to_wallpaper_glass() {
+        let mut low = Config::default();
+        low.apply_first_run_ram_hint(8 * 1024 * 1024 * 1024);
+        assert_eq!(low.look.glass, Glass::Wallpaper);
+
+        let mut shared_8gb = Config::default();
+        shared_8gb.apply_first_run_ram_hint(7_800_000_000);
+        assert_eq!(shared_8gb.look.glass, Glass::Wallpaper);
+
+        let mut zero = Config::default();
+        zero.apply_first_run_ram_hint(0);
+        assert_eq!(zero.look.glass, Glass::Live, "unknown RAM size keeps default");
+
+        let mut high = Config::default();
+        high.apply_first_run_ram_hint(16 * 1024 * 1024 * 1024);
+        assert_eq!(high.look.glass, Glass::Live);
+    }
+
     #[test]
     fn a_reset_touches_only_what_it_names() {
         let mut c = Config::default();

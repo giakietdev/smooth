@@ -63,15 +63,15 @@ fn next_due_reminder(st: &State, last: i64, now: i64, reminded: &HashSet<(i64, S
 }
 
 /// Milliseconds until the computer is measured again; `None` when nobody would see it. `looks`: how often it was since somebody could see it.
-fn measure_every(on_bar: bool, opened: bool, game: bool, looks: u32) -> Option<u64> {
+fn measure_every(on_bar: bool, opened: bool, game: bool, saving: bool, looks: u32) -> Option<u64> {
     match () {
         _ if !on_bar && !opened => None,
         // What is there may be old. The processor's load needs two looks.
         _ if looks == 0 => Some(0),
         _ if looks == 1 => Some(250),
         _ if opened => Some(1000),
-        // A game needs the computer more than the bar does.
-        _ if game => Some(5000),
+        // A game or power-saving mode needs the computer more than the bar does.
+        _ if game || saving => Some(5000),
         _ => Some(2000),
     }
 }
@@ -550,7 +550,10 @@ impl App {
     pub fn new(run: Run) -> Result<App> {
         let _ = std::fs::create_dir_all(util::data_dir());
         let config_at = written(&file(CONFIG));
-        let cfg = Config::load(&file(CONFIG));
+        let mut cfg = Config::load(&file(CONFIG));
+        if config_at.is_none() {
+            cfg.apply_first_run_ram_hint(stats::total_memory_bytes());
+        }
         let look = util::system_look();
         win::register()?;
         let host = win::host()?;
@@ -972,7 +975,7 @@ impl App {
             _ => None,
         };
         // Nobody reads a panel while the screen is off, though it may still be open.
-        if let Some(ms) = measure_every(self.shows(Island::meter), self.visible && widget.is_some_and(Island::meter), self.game, self.looks) {
+        if let Some(ms) = measure_every(self.shows(Island::meter), self.visible && widget.is_some_and(Island::meter), self.game, self.st.saving(), self.looks) {
             if !self.waiting(Tick::Stats) {
                 self.after(Tick::Stats, ms);
             }
@@ -1366,6 +1369,9 @@ impl App {
             Tick::Trim => {
                 if self.shown.panel.is_none() {
                     self.thin_out();
+                    if self.st.saving() {
+                        self.prune_icons_for_saving();
+                    }
                     self.gfx.trim();
                     util::give_back();
                 }
@@ -1525,6 +1531,10 @@ impl App {
                     self.look();
                     self.restyle();
                     self.wallpaper();
+                    self.cancel(Tick::Stats);
+                    if self.st.saving() {
+                        self.later(Tick::Trim, 500);
+                    }
                 }
                 if self.power() {
                     self.refresh_power();
@@ -2059,7 +2069,7 @@ impl App {
                 let st = &self.st;
                 let desks = &self.desks;
                 let active = || active_icon_keys(st, desks);
-                if apply_icon_preserving(&mut st.icons.borrow_mut(), &mut self.icon_retries, k, picture, Instant::now(), active) {
+                if apply_icon_preserving(&mut st.icons.borrow_mut(), &mut self.icon_retries, k, picture, Instant::now(), st.saving(), active) {
                     self.dirty |= topic::ICONS;
                 }
                 self.schedule_icon_retry();
@@ -4108,6 +4118,12 @@ impl App {
             if (was.look.glass, was.look.saving) != (now.look.glass, now.look.saving) {
                 self.wallpaper();
             }
+            if was.look.saving != now.look.saving {
+                self.cancel(Tick::Stats);
+                if self.st.saving() {
+                    self.later(Tick::Trim, 500);
+                }
+            }
             self.after(Tick::Restyle, 25);
         }
         if was.general.size != now.general.size || was.bar.edge != now.bar.edge || self.with_bar(&was) != self.with_bar(&now) {
@@ -4377,6 +4393,21 @@ impl App {
         }
     }
 
+    /// Reclaim stale icon bitmaps when idle in power-saving mode.
+    fn prune_icons_for_saving(&mut self) {
+        let (base, margin) = icon_cache_limits(true);
+        let mut icons = self.st.icons.borrow_mut();
+        if icons.len() <= base {
+            return;
+        }
+        let keep = active_icon_keys(&self.st, &self.desks);
+        let cap = base.max(keep.len().saturating_add(margin));
+        if icons.len() > cap {
+            icons.retain(|k, v| k.starts_with("tray:") || v.is_none() || keep.contains(k));
+            self.icon_retries.retain(|k| icons.contains_key(k));
+        }
+    }
+
     // For the parts of the program that live in other files.
 
     pub fn link_host(&self) -> isize {
@@ -4580,11 +4611,29 @@ fn active_icon_keys(st: &State, desks: &[crate::desktop::DeskLayer]) -> HashSet<
     keep
 }
 
+/// Icon cache `(base_cap, headroom)` thresholds — tighter in power-saving mode for low-RAM PCs.
+fn icon_cache_limits(saving: bool) -> (usize, usize) {
+    if saving {
+        (160, 32)
+    } else {
+        (500, 128)
+    }
+}
+
+/// Drop cached custom buddy bitmaps (`file:<path>`) no longer referenced by any desktop box.
+pub(crate) fn prune_buddy_cache(cache: &mut HashMap<String, Option<Rc<Bitmap>>>, boxes: &[smooth_core::desktop::DesktopBox]) {
+    if cache.is_empty() {
+        return;
+    }
+    let keep: HashSet<String> = boxes.iter().map(|b| smooth_core::desktop::normalize_buddy(&b.buddy)).filter(|k| k.starts_with("file:")).collect();
+    cache.retain(|k, _| keep.contains(k));
+}
+
 /// Apply a completed icon load without clobbering an existing picture or poisoning an evicted slot.
 /// Returns `true` when the cache gained a picture and views need repainting.
 #[cfg(test)]
 fn apply_icon(icons: &mut HashMap<String, Option<Rc<Bitmap>>>, retries: &mut smooth_core::icons::Retries, key: String, picture: Option<Rc<Bitmap>>, now: Instant) -> bool {
-    apply_icon_preserving(icons, retries, key, picture, now, HashSet::new)
+    apply_icon_preserving(icons, retries, key, picture, now, false, HashSet::new)
 }
 
 /// Apply a completed icon load while preserving tray icons, in-flight entries (`None`), and
@@ -4595,13 +4644,15 @@ fn apply_icon_preserving(
     key: String,
     picture: Option<Rc<Bitmap>>,
     now: Instant,
+    saving: bool,
     active: impl FnOnce() -> HashSet<String>,
 ) -> bool {
     match picture {
         Some(bmp) => {
-            if icons.len() > 500 {
+            let (base, headroom) = icon_cache_limits(saving);
+            if icons.len() > base {
                 let keep = active();
-                let cap = 500usize.max(keep.len().saturating_add(128));
+                let cap = base.max(keep.len().saturating_add(headroom));
                 if icons.len() > cap {
                     icons.retain(|k, v| k.starts_with("tray:") || v.is_none() || keep.contains(k));
                     retries.retain(|k| icons.contains_key(k));
@@ -4780,17 +4831,18 @@ mod tests {
 
     #[test]
     fn a_bar_next_to_a_game_is_still_measured() {
-        assert_eq!(measure_every(true, false, true, 30), Some(5000));
-        assert_eq!(measure_every(true, false, false, 30), Some(2000));
-        assert_eq!(measure_every(false, true, true, 30), Some(1000));
-        assert_eq!(measure_every(false, false, true, 30), None);
+        assert_eq!(measure_every(true, false, true, false, 30), Some(5000));
+        assert_eq!(measure_every(true, false, false, false, 30), Some(2000));
+        assert_eq!(measure_every(true, false, false, true, 30), Some(5000));
+        assert_eq!(measure_every(false, true, true, true, 30), Some(1000));
+        assert_eq!(measure_every(false, false, true, false, 30), None);
     }
     /// Such as when Win brings the bar back over a game.
     #[test]
     fn old_numbers_are_replaced_at_once() {
-        assert_eq!(measure_every(true, false, true, 0), Some(0));
-        assert_eq!(measure_every(true, false, true, 1), Some(250));
-        assert_eq!(measure_every(true, false, true, 2), Some(5000));
+        assert_eq!(measure_every(true, false, true, false, 0), Some(0));
+        assert_eq!(measure_every(true, false, true, false, 1), Some(250));
+        assert_eq!(measure_every(true, false, true, false, 2), Some(5000));
     }
 
     #[test]
@@ -5007,7 +5059,7 @@ mod tests {
         }
 
         // Above `500.max(520 + 128) = 648`, eviction drops only stale entries and preserves active/in-flight/tray.
-        assert!(apply_icon_preserving(&mut icons, &mut retries, "new:1".into(), Some(bmp.clone()), t0, || active.clone()));
+        assert!(apply_icon_preserving(&mut icons, &mut retries, "new:1".into(), Some(bmp.clone()), t0, false, || active.clone()));
         assert!(icons.contains_key("tray:0"));
         assert!(matches!(icons.get("inflight:1"), Some(None)));
         assert!(icons.contains_key("new:1"));
@@ -5015,6 +5067,47 @@ mod tests {
         for i in 0..520 {
             assert!(icons.contains_key(&format!("active:{i}")), "active key {i} must not be evicted");
         }
+    }
+
+    #[test]
+    fn icon_cache_eviction_uses_tighter_cap_in_saving_mode() {
+        let mut icons: HashMap<String, Option<Rc<Bitmap>>> = HashMap::new();
+        let mut retries = smooth_core::icons::Retries::default();
+        let t0 = Instant::now();
+        let bmp = Bitmap::new(1, 1, vec![1, 2, 3, 255]);
+
+        let mut active = HashSet::new();
+        for i in 0..20 {
+            let k = format!("active:{i}");
+            active.insert(k.clone());
+            icons.insert(k, Some(bmp.clone()));
+        }
+        for i in 0..160 {
+            icons.insert(format!("stale:{i}"), Some(bmp.clone()));
+        }
+        // In saving mode, `180 > 160.max(20 + 32)` evicts stale icons immediately.
+        assert!(apply_icon_preserving(&mut icons, &mut retries, "new:1".into(), Some(bmp), t0, true, || active.clone()));
+        assert!(!icons.contains_key("stale:0"));
+        assert!(icons.contains_key("active:0"));
+        assert!(icons.contains_key("new:1"));
+    }
+
+    #[test]
+    fn prune_buddy_cache_evicts_unused_custom_files() {
+        let bmp = Bitmap::new(1, 1, vec![1, 2, 3, 255]);
+        let mut cache = HashMap::new();
+        cache.insert("file:C:\\keep.png".into(), Some(bmp.clone()));
+        cache.insert("file:C:\\stale.png".into(), Some(bmp));
+        cache.insert("file:C:\\missing.png".into(), None);
+
+        let boxes = vec![
+            smooth_core::desktop::DesktopBox { id: 1, buddy: "file:C:\\keep.png".into(), ..Default::default() },
+            smooth_core::desktop::DesktopBox { id: 2, buddy: "cat".into(), ..Default::default() },
+        ];
+        prune_buddy_cache(&mut cache, &boxes);
+        assert!(cache.contains_key("file:C:\\keep.png"));
+        assert!(!cache.contains_key("file:C:\\stale.png"));
+        assert!(!cache.contains_key("file:C:\\missing.png"));
     }
 
     #[test]

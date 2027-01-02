@@ -568,8 +568,25 @@ fn stand_ins(l: &mut List) {
 }
 
 fn look(l: &mut List) {
+    use super::desktop::desk_text;
     let st = l.ui.st;
     let cfg = &st.cfg;
+    l.section(desk_text("Performance", "Hiệu năng"));
+    if cfg.is_light_mode() {
+        l.button(
+            desk_text("Light mode (8 GB RAM / low-spec)", "Chế độ nhẹ (máy yếu / 8 GB RAM)"),
+            desk_text("Active: wallpaper glass, power saving, no shadows, previews or zoom", "Đang bật: kính hình nền, tiết kiệm pin, tắt bóng, phóng to và xem trước"),
+            desk_text("Restore defaults", "Khôi phục mặc định"),
+            Act::Set(Rc::new(|c| c.restore_balanced_look())),
+        );
+    } else {
+        l.button(
+            desk_text("Light mode (8 GB RAM / low-spec)", "Chế độ nhẹ (máy yếu / 8 GB RAM)"),
+            desk_text("Wallpaper glass, save power, no shadows, previews or dock zoom", "Kính hình nền, tiết kiệm pin, tắt bóng, phóng to icon và xem trước"),
+            desk_text("Enable", "Bật ngay"),
+            Act::Set(Rc::new(|c| c.apply_light_mode())),
+        );
+    }
     l.section(tr("Glass"));
     // What would change nothing is not there, and the reason is.
     let own = st.contrast.is_none();

@@ -68,6 +68,7 @@ pub struct BuddyRig {
     yaw: ContainerVisual,
     layer: Layer,
     shadow: DropShadow,
+    shadow_on: bool,
     bubble: Layer,
     badge: Cell<Option<Reaction>>,
     dip_size: f32,
@@ -124,6 +125,7 @@ impl BuddyRig {
             yaw,
             layer,
             shadow,
+            shadow_on: true,
             bubble,
             badge: Cell::new(None),
             dip_size,
@@ -188,6 +190,20 @@ impl BuddyRig {
 
     pub fn set_visible(&self, on: bool) -> Result<()> {
         self.anchor.SetIsVisible(on)
+    }
+
+    /// Toggle the WinRT `DropShadow` on the mascot sprite to avoid an extra DWM blur pass in saving mode.
+    pub fn set_shadow(&mut self, on: bool) -> Result<()> {
+        if self.shadow_on == on {
+            return Ok(());
+        }
+        if on {
+            self.layer.visual.SetShadow(&self.shadow)?;
+        } else {
+            self.layer.visual.SetShadow(None::<&CompositionShadow>)?;
+        }
+        self.shadow_on = on;
+        Ok(())
     }
 
     /// Both coordinates run from -1 to 1, with zero straight ahead.

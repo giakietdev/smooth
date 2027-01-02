@@ -190,6 +190,8 @@ impl App {
         if !open && n > 0 || n > LARGE {
             icons.retain(|k, _| !k.starts_with(BIG) || shot.as_ref() == Some(k));
         }
+        drop(icons);
+        crate::app::prune_buddy_cache(&mut self.st.desk_buddy_cache, &self.st.cfg.desktop.boxes);
     }
 
     // The list.

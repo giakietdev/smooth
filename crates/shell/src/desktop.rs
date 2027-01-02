@@ -186,11 +186,16 @@ impl DeskLayer {
         }
         self.atlas = None;
         self.bursts.clear();
+        let want_sheen = desk_toys_allowed(st.pal.edge.is_some(), st.saving());
+        let want_shadow = buddy_shadow_enabled(st.saving(), st.cfg.look.shadows);
         for toy in self.toys.values_mut() {
-            if st.pal.edge.is_some() {
+            if !want_sheen {
                 toy.sheen = None;
             } else if let Some(sheen) = &toy.sheen {
                 let _ = sheen.settle();
+            }
+            if let Some((_, _, _, rig)) = &mut toy.buddy {
+                let _ = rig.set_shadow(want_shadow);
             }
         }
         done
@@ -311,11 +316,12 @@ impl DeskLayer {
         let toy = self.toys.entry(b.id).or_insert_with(|| ToyVisuals { buddy: None, sheen: None, was_open_folder: is_open_folder });
         toy.was_open_folder = is_open_folder;
 
-        if st.pal.edge.is_some() {
+        if !desk_toys_allowed(st.pal.edge.is_some(), st.saving()) {
             toy.sheen = None;
         } else if toy.sheen.is_none() {
             toy.sheen = CardSheen::new(&self.gfx, &s.glass).ok();
         }
+        let want_shadow = buddy_shadow_enabled(st.saving(), st.cfg.look.shadows);
 
         let compact_folder = b.mode == BoxMode::Folder && !is_open_folder;
         let (dip_size, anchor_x, overhang_dip) = if compact_folder { (52.0, 0.5, 45.0) } else { (54.0, 0.5, 48.0) };
@@ -333,10 +339,12 @@ impl DeskLayer {
                             *old_dip = dip_size;
                         }
                         let _ = rig.set_placement(anchor_x, overhang_dip, min_y_px, self.scale);
+                        let _ = rig.set_shadow(want_shadow);
                         let _ = rig.set_visible(buddy_visible);
                     }
                 } else {
-                    toy.buddy = BuddyRig::new(&self.gfx, &s.glass, &bmp, dip_size, self.scale, anchor_x, overhang_dip, min_y_px).ok().map(|rig| {
+                    toy.buddy = BuddyRig::new(&self.gfx, &s.glass, &bmp, dip_size, self.scale, anchor_x, overhang_dip, min_y_px).ok().map(|mut rig| {
+                        let _ = rig.set_shadow(want_shadow);
                         let _ = rig.set_visible(buddy_visible);
                         (key, bmp, dip_size, rig)
                     });
@@ -532,7 +540,7 @@ impl DeskLayer {
                 let _ = rig.celebrate(kind, motion);
             }
         }
-        if st.pal.edge.is_some() || motion.reduced {
+        if !desk_toys_allowed(st.pal.edge.is_some(), st.saving()) || motion.reduced {
             return;
         }
         if self.atlas.as_ref().is_none_or(|a| a.generation() != self.gfx.generation()) {
@@ -635,10 +643,31 @@ impl Drop for DeskLayer {
     }
 }
 
+/// Whether expensive desktop card toys (`CardSheen`, `SparkleBurst`) should stay enabled.
+fn desk_toys_allowed(high_contrast: bool, saving: bool) -> bool {
+    !high_contrast && !saving
+}
+
+/// Whether the peeking buddy's WinRT `DropShadow` blur pass should stay enabled.
+fn buddy_shadow_enabled(saving: bool, shadows: f32) -> bool {
+    !saving && shadows > 0.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use smooth_core::desktop::{FOLDER_H, FOLDER_W};
+
+    #[test]
+    fn saving_mode_disables_desktop_toys_and_buddy_shadows() {
+        assert!(desk_toys_allowed(false, false));
+        assert!(!desk_toys_allowed(false, true));
+        assert!(!desk_toys_allowed(true, false));
+
+        assert!(buddy_shadow_enabled(false, 100.0));
+        assert!(!buddy_shadow_enabled(true, 100.0));
+        assert!(!buddy_shadow_enabled(false, 0.0));
+    }
 
     #[test]
     fn box_display_rect_handles_fence_folded_and_expanded_folder() {
