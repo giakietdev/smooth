@@ -172,7 +172,8 @@ impl App {
         let win = self.desks[dn].input;
         let zone = at.and_then(|(x, y)| self.desks[dn].hit_zone(&self.st, x, y));
         let hovered_box = zone.map(|(id, _)| id);
-        if hovered_box != self.st.desk_hovered_box {
+        let stale_leave = at.is_none() && self.st.desk_hovered_box.is_some_and(|id| !self.desks[dn].boxes.contains_key(&id));
+        if !stale_leave && hovered_box != self.st.desk_hovered_box {
             if let Some(prev_id) = self.st.desk_hovered_box {
                 if let Some(prev_desk) = self.desks.iter().find(|d| d.boxes.contains_key(&prev_id)) {
                     prev_desk.leave_toy(prev_id, self.motion);
@@ -281,11 +282,12 @@ impl App {
                     let lean_val = *lean;
                     let work = self.desks[dn].work_rect(&self.st);
                     let step = self.st.cfg.desktop.snap;
-                    let open_folder = self.st.desk_open_folder;
                     if let Some(b) = self.st.cfg.desktop.boxes.iter_mut().find(|b| b.id == box_id) {
-                        let compact_folder = b.mode == smooth_core::desktop::BoxMode::Folder && open_folder != Some(box_id);
-                        let (sz, collapsed) = if compact_folder { ((smooth_core::desktop::FOLDER_W, smooth_core::desktop::FOLDER_H), false) } else { ((b.w, b.h), b.collapsed) };
-                        let (nx, ny) = move_desktop_box((x, y), grip, sz, work, step, collapsed);
+                        let (nx, ny) = if b.mode == smooth_core::desktop::BoxMode::Folder {
+                            move_desktop_folder((x, y), grip, work, step)
+                        } else {
+                            move_desktop_box((x, y), grip, (b.w, b.h), work, step, b.collapsed)
+                        };
                         if (b.x, b.y) != (nx, ny) {
                             (b.x, b.y) = (nx, ny);
                             self.dirty |= topic::DESKTOP;
@@ -298,7 +300,11 @@ impl App {
                     let work = self.desks[dn].work_rect(&self.st);
                     let step = self.st.cfg.desktop.snap;
                     if let Some(b) = self.st.cfg.desktop.boxes.iter_mut().find(|b| b.id == box_id) {
-                        let (nw, nh) = resize_desktop_box((b.x, b.y), orig, start, (x, y), work, step);
+                        let (nw, nh) = if b.mode == smooth_core::desktop::BoxMode::Folder {
+                            resize_desktop_folder(orig, start, (x, y), work, step)
+                        } else {
+                            resize_desktop_box((b.x, b.y), orig, start, (x, y), work, step)
+                        };
                         if (b.w, b.h) != (nw, nh) {
                             (b.w, b.h) = (nw, nh);
                             self.dirty |= topic::DESKTOP;
@@ -824,17 +830,22 @@ impl App {
             if button == Button::Left {
                 match zone {
                     Some((box_id, crate::desktop::DeskZone::ResizeSe)) if !self.st.cfg.desktop.locked => {
-                        if let Some(b) = self.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id && !b.collapsed) {
+                        if let (Some(b), Some(r)) =
+                            (self.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id && !(b.mode == smooth_core::desktop::BoxMode::Fence && b.collapsed)), self.desks[dn].box_rect(box_id))
+                        {
                             win::capture(Some(h));
                             win::set_cursor(win::Cursor::ResizeSe);
-                            self.grab = Grab::DeskResize { win: h, box_id, start: (x, y), orig: (b.w, b.h) };
+                            let orig = if b.mode == smooth_core::desktop::BoxMode::Folder { (r.w, r.h) } else { (b.w, b.h) };
+                            self.grab = Grab::DeskResize { win: h, box_id, start: (x, y), orig };
                         }
                     }
                     Some((box_id, crate::desktop::DeskZone::Header)) if !self.st.cfg.desktop.locked => {
                         if let (Some(b), Some(r)) = (self.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id), self.desks[dn].box_rect(box_id)) {
+                            let work = self.desks[dn].work_rect(&self.st);
+                            let base = if b.mode == smooth_core::desktop::BoxMode::Folder { smooth_core::desktop::folder_rect(b, work) } else { r };
                             win::capture(Some(h));
                             win::set_cursor(win::Cursor::Move);
-                            self.grab = Grab::DeskMove { win: h, box_id, grip: (x - r.x, y - r.y), orig: (b.x, b.y), last_x: x, lean: 0.0 };
+                            self.grab = Grab::DeskMove { win: h, box_id, grip: (x - base.x, y - base.y), orig: (b.x, b.y), last_x: x, lean: 0.0 };
                         }
                     }
                     Some((box_id, crate::desktop::DeskZone::Buddy)) => {
@@ -847,7 +858,7 @@ impl App {
                                 Act::DesktopOpenItem(_, idx) => Some(idx),
                                 _ => None,
                             };
-                            let folder_drag = matches!(spot.act, Act::DesktopToggleFolder(_)) && !self.st.cfg.desktop.locked;
+                            let folder_drag = matches!(spot.act, Act::DesktopToggleFolder(_)) && self.st.desk_open_folder != Some(box_id) && !self.st.cfg.desktop.locked;
                             let _ = self.desks[dn].with(&self.st, self.motion, box_id, |cx, s| s.page.press(cx, place, Some((x - s.rect.x, y - s.rect.y))));
                             win::capture(Some(h));
                             self.grab = Grab::DeskPress { win: h, box_id, place, label: spot.label, button, x, y, item, folder_drag };
@@ -2947,11 +2958,31 @@ fn move_desktop_box(cursor: (f32, f32), grip: (f32, f32), size: (f32, f32), work
     (r.x, r.y)
 }
 
+/// Move a `BoxMode::Folder` anchor using compact `FOLDER_W × FOLDER_H` bounds (avoiding `clamp_box`'s `MIN_W` right-edge wall).
+fn move_desktop_folder(cursor: (f32, f32), grip: (f32, f32), work: Rect, step: f32) -> (f32, f32) {
+    let nx = smooth_core::desktop::snap(cursor.0 - grip.0, step);
+    let ny = smooth_core::desktop::snap(cursor.1 - grip.1, step);
+    let probe = smooth_core::desktop::DesktopBox { x: nx, y: ny, ..Default::default() };
+    let r = smooth_core::desktop::folder_rect(&probe, work);
+    (r.x, r.y)
+}
+
 fn resize_desktop_box(pos: (f32, f32), orig_size: (f32, f32), start: (f32, f32), cursor: (f32, f32), work: Rect, step: f32) -> (f32, f32) {
     let max_w = (work.right() - pos.0).max(smooth_core::desktop::MIN_W);
     let max_h = (work.bottom() - pos.1).max(smooth_core::desktop::MIN_H);
     let nw = smooth_core::desktop::snap((orig_size.0 + cursor.0 - start.0).max(smooth_core::desktop::MIN_W), step).clamp(smooth_core::desktop::MIN_W, max_w);
     let nh = smooth_core::desktop::snap((orig_size.1 + cursor.1 - start.1).max(smooth_core::desktop::MIN_H), step).clamp(smooth_core::desktop::MIN_H, max_h);
+    (nw.round(), nh.round())
+}
+
+/// Resize an unfolded `BoxMode::Folder` without clamping its width to `work.right() - b.x` (its popup stays centered inside `work`).
+fn resize_desktop_folder(orig_size: (f32, f32), start: (f32, f32), cursor: (f32, f32), work: Rect, step: f32) -> (f32, f32) {
+    let min_w = smooth_core::desktop::DEFAULT_W;
+    let min_h = smooth_core::desktop::DEFAULT_H;
+    let max_w = work.w.max(min_w);
+    let max_h = work.h.max(min_h);
+    let nw = smooth_core::desktop::snap((orig_size.0 + cursor.0 - start.0).max(min_w), step).clamp(min_w, max_w);
+    let nh = smooth_core::desktop::snap((orig_size.1 + cursor.1 - start.1).max(min_h), step).clamp(min_h, max_h);
     (nw.round(), nh.round())
 }
 #[cfg(test)]
@@ -3133,5 +3164,22 @@ mod tests {
 
         let max_edge = resize_desktop_box((1600.0, 900.0), (300.0, 160.0), (1900.0, 1060.0), (2400.0, 1500.0), work, 12.0);
         assert_eq!(max_edge, (320.0, 180.0), "resize clamps to work right/bottom without drifting origin");
+
+        // Compact 2x2 Folder reaches the true right/bottom work edge (no MIN_W invisible wall).
+        let right_edge = move_desktop_folder((2200.0, 1400.0), (20.0, 20.0), work, 12.0);
+        assert_eq!(right_edge, (work.right() - smooth_core::desktop::FOLDER_W, work.bottom() - smooth_core::desktop::FOLDER_H));
+
+        // Dragging an unfolded Folder header relative to its compact anchor never teleports.
+        let folder = smooth_core::desktop::DesktopBox { x: 408.0, y: 300.0, w: 340.0, h: 280.0, mode: smooth_core::desktop::BoxMode::Folder, ..Default::default() };
+        let base = smooth_core::desktop::folder_rect(&folder, work);
+        let start = (350.0, 240.0);
+        let grip = (start.0 - base.x, start.1 - base.y);
+        assert_eq!(move_desktop_folder((362.0, 252.0), grip, work, 12.0), (420.0, 312.0));
+
+        // Resizing an unfolded Folder near the right edge keeps DEFAULT_W/H floor and grows freely inside work.
+        let folder_grow = resize_desktop_folder((340.0, 280.0), (1900.0, 600.0), (1948.0, 648.0), work, 12.0);
+        assert_eq!(folder_grow, (384.0, 324.0));
+        let folder_min = resize_desktop_folder((340.0, 280.0), (400.0, 400.0), (100.0, 100.0), work, 12.0);
+        assert_eq!(folder_min, (smooth_core::desktop::DEFAULT_W, smooth_core::desktop::DEFAULT_H));
     }
 }

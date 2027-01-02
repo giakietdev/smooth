@@ -2220,9 +2220,13 @@ impl App {
                 }
             }),
             Msg::ChosenDeskBuddy(box_id, path, pixels) => {
+                let Some(p) = pixels else {
+                    self.say(views::desktop::desk_text("Mascot", "Nhân vật"), tr("That did not work"));
+                    return;
+                };
                 let key = smooth_core::desktop::normalize_buddy(&format!("file:{path}"));
                 if !key.is_empty() {
-                    self.st.desk_buddy_cache.insert(key.clone(), pixels.map(|p| Bitmap::new(p.w, p.h, p.bgra)));
+                    self.st.desk_buddy_cache.insert(key.clone(), Some(Bitmap::new(p.w, p.h, p.bgra)));
                     self.set(move |c| {
                         smooth_core::desktop::set_box_buddy(&mut c.desktop.boxes, box_id, &key);
                     });
