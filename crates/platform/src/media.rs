@@ -237,10 +237,20 @@ struct Playback {
     position: f64,
     duration: f64,
     at: Instant,
+    /// Timestamp when `duration` last changed, so chunked livestream DVR updates (e.g. +5s every 5s)
+    /// are measured against the last duration change instead of the most recent 1s timeline tick.
+    duration_at: Instant,
 }
 impl Playback {
-    fn from_track(t: &Track) -> Self {
-        Self { playing: t.playing, position: t.position, duration: t.duration, at: t.at }
+    fn next(prev: Option<Self>, playing: bool, position: f64, duration: f64, at: Instant) -> Self {
+        let duration_at = match prev {
+            Some(was) if (duration - was.duration).abs() <= 0.1 => was.duration_at,
+            _ => at,
+        };
+        Self { playing, position, duration, at, duration_at }
+    }
+    fn from_track(t: &Track, prev: Option<Self>) -> Self {
+        Self::next(prev, t.playing, t.position, t.duration, t.at)
     }
     fn position_at(&self, now: Instant) -> f64 {
         let elapsed = if self.playing { now.saturating_duration_since(self.at).as_secs_f64() } else { 0.0 };
@@ -253,6 +263,9 @@ impl Playback {
     }
 }
 
+/// Largest single-step DVR chunk growth treated as livestream expansion rather than a new track.
+const MAX_DVR_CHUNK: f64 = 15.0;
+
 /// Whether a playback or timeline change on the same session looks like a new track or resumed
 /// video whose metadata should be re-read even without `MediaPropertiesChanged`.
 fn should_refresh_song(prev: Option<Playback>, cur: Playback, seeking: bool) -> bool {
@@ -261,16 +274,55 @@ fn should_refresh_song(prev: Option<Playback>, cur: Playback, seeking: bool) -> 
     if !was.playing && cur.playing {
         return true;
     }
-    let elapsed = cur.at.saturating_duration_since(was.at).as_secs_f64();
-    // Duration shrank, or jumped ahead faster than real-time livestream DVR growth.
-    if cur.duration + 1.5 < was.duration || cur.duration > was.duration + elapsed + 2.0 {
+    let dur_delta = cur.duration - was.duration;
+    // Duration shrank noticeably -> definitely a different video/track.
+    if dur_delta < -1.5 {
         return true;
+    }
+    // Duration jumped faster than real-time livestream DVR growth (measured since last duration change).
+    if dur_delta > 2.0 {
+        let dur_elapsed = cur.at.saturating_duration_since(was.duration_at).as_secs_f64();
+        let dvr_growth = dur_delta <= dur_elapsed + 2.0 && dur_delta <= MAX_DVR_CHUNK;
+        if !dvr_growth {
+            return true;
+        }
     }
     // Timeline jumped back near the start of a new video/track (ignore our own Seek command).
-    if !seeking && cur.position < 3.0 && was.position_at(cur.at) > cur.position + 3.0 {
-        return true;
+    !seeking && cur.position < 3.0 && was.position_at(cur.at) > cur.position + 3.0
+}
+
+/// Bounded event-driven retry tracker for `TryGetMediaPropertiesAsync` when a detected track
+/// transition fails transiently or returns the previous track's metadata before the browser updates.
+const REFRESH_ATTEMPTS: u8 = 3;
+const REFRESH_MIN_GAP: Duration = Duration::from_millis(800);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PendingRefresh {
+    remaining: u8,
+    last_attempt: Option<Instant>,
+}
+impl PendingRefresh {
+    fn arm(&mut self) {
+        self.remaining = REFRESH_ATTEMPTS;
+        self.last_attempt = None;
     }
-    false
+    fn due(&self, now: Instant) -> bool {
+        self.remaining > 0 && self.last_attempt.is_none_or(|t| now.saturating_duration_since(t) >= REFRESH_MIN_GAP)
+    }
+    fn finish(&mut self, ok: bool, changed_track: bool, now: Instant) {
+        if ok && changed_track {
+            self.clear();
+        } else if self.remaining > 0 {
+            self.remaining -= 1;
+            self.last_attempt = Some(now);
+        } else if !ok {
+            self.remaining = REFRESH_ATTEMPTS.saturating_sub(1);
+            self.last_attempt = Some(now);
+        }
+    }
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// Which player key to follow instead of `current`, if any (`None` keeps Windows' `current`).
@@ -296,11 +348,37 @@ fn follow_key(current: (&str, Option<u64>, bool), before: (&str, Option<u64>), p
     playing().map(|p| p.key)
 }
 
-fn transport_key(transports: &[Transport], session: &Session, app: &str) -> Option<u64> {
-    transports.iter().find(|t| t.session == *session).map(|t| t.key).or_else(|| {
-        let mut same = transports.iter().filter(|t| t.app == app);
-        same.next().filter(|_| same.next().is_none()).map(|t| t.key)
+/// Resolve a session's transport key. When `known_key` is already known for a watched or picked
+/// session, never fall back to unique-app matching — otherwise removing session A while sibling B
+/// remains would falsely identify dead A as B.
+fn resolve_key<T: PartialEq>(transports: &[(u64, &str, &T)], session: &T, app: &str, known_key: Option<u64>) -> Option<u64> {
+    if let Some(k) = known_key {
+        return transports.iter().find(|(tk, _, ts)| *tk == k || **ts == *session).map(|(tk, _, _)| *tk);
+    }
+    transports.iter().find(|(_, _, ts)| **ts == *session).map(|(tk, _, _)| *tk).or_else(|| {
+        let mut same = transports.iter().filter(|(_, ta, _)| *ta == app);
+        same.next().filter(|_| same.next().is_none()).map(|(tk, _, _)| *tk)
     })
+}
+
+/// Resolve a manually picked source across session-list refreshes without hijacking a surviving
+/// sibling of the same app when the picked session disappears.
+fn resolve_picked<T: PartialEq>(
+    all: &[T],
+    transports: &[(u64, &str, &T)],
+    picked_session: &T,
+    picked_app: &str,
+    picked_key: Option<u64>,
+    name_of: impl Fn(&T) -> String,
+) -> Option<(usize, Option<u64>)> {
+    if let Some(k) = picked_key {
+        let t = transports.iter().find(|(tk, _, ts)| *tk == k || **ts == *picked_session)?;
+        let idx = all.iter().position(|s| s == t.2)?;
+        return Some((idx, Some(t.0)));
+    }
+    let idx = place(all, picked_session, picked_app, name_of)?;
+    let key = resolve_key(transports, &all[idx], picked_app, None);
+    Some((idx, key))
 }
 
 /// Whether `chosen` refers to the same watched session, accounting for fresh WinRT wrappers
@@ -316,12 +394,21 @@ fn same_session(same_obj: bool, before: (Option<u64>, &str), chosen: (Option<u64
     }
 }
 
+struct Picked {
+    session: Session,
+    app: String,
+    key: Option<u64>,
+}
+
 struct Watch {
     session: Session,
+    app: String,
+    key: Option<u64>,
     tokens: [i64; 3],
 }
 impl Watch {
-    fn new(session: Session, tx: &Sender<Cmd>) -> Result<Watch> {
+    fn new(session: Session, key: Option<u64>, tx: &Sender<Cmd>) -> Result<Watch> {
+        let app = name(&session);
         let send = |c: Cmd| {
             let tx = tx.clone();
             move || {
@@ -335,7 +422,7 @@ impl Watch {
             session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| b()))?,
             session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| c()))?,
         ];
-        Ok(Watch { session, tokens })
+        Ok(Watch { session, app, key, tokens })
     }
 }
 impl Drop for Watch {
@@ -405,11 +492,12 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
             Ok(())
         }));
         let mut watch: Option<Watch> = None;
-        let mut picked: Option<(Session, String)> = None;
+        let mut picked: Option<Picked> = None;
         let mut song = (String::new(), String::new(), None);
         // Has a missing title or cover been asked for a second time?
         let mut again = false;
         let mut prev_playback: Option<Playback> = None;
+        let mut pending_refresh = PendingRefresh::default();
         let mut sought_at: Option<Instant> = None;
         let mut last: Option<Track> = None;
         let mut start = 0.0f64;
@@ -447,55 +535,72 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                     post_players(players.clone());
                 }
             }
+            let trefs: Vec<(u64, &str, &Session)> = transports.iter().map(|t| (t.key, t.app.as_str(), &t.session)).collect();
             let other = match wish {
-                Some(Cmd::Source(i)) => all.get(i).map(|s| (s.clone(), name(s))),
+                Some(Cmd::Source(i)) => all.get(i).map(|s| {
+                    let app = name(s);
+                    let key = resolve_key(&trefs, s, &app, None);
+                    Picked { session: s.clone(), app, key }
+                }),
                 _ => None,
             };
             let turn = other.is_some();
             picked = other.or(picked);
             let quiet = QUIET.lock().unwrap().clone();
             if news.sessions || turn || watch.is_none() || news.players {
-                let before = watch.as_ref().map(|w| name(&w.session)).unwrap_or_default();
-                let before_key = watch.as_ref().and_then(|w| transport_key(&transports, &w.session, &before));
-                let chosen: Option<(Session, Option<u64>)> = picked
-                    .as_ref()
-                    .and_then(|(s, app)| {
-                        let s = all[place(&all, s, app, name)?].clone();
-                        let k = transport_key(&transports, &s, app);
-                        Some((s, k))
-                    })
-                    .or_else(|| {
-                        if let Ok(current) = m.GetCurrentSession() {
-                            let id = name(&current);
-                            let cur_key = transport_key(&transports, &current, &id);
-                            let cur_playing = current
-                                .GetPlaybackInfo()
-                                .and_then(|i| i.PlaybackStatus())
-                                .map(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-                                .unwrap_or_else(|_| cur_key.and_then(|k| players.iter().find(|p| p.key == k)).is_some_and(|p| p.playing));
-                            if let Some(key) = follow_key((&id, cur_key, cur_playing), (&before, before_key), &players, &quiet) {
-                                if let Some(t) = transports.iter().find(|t| t.key == key) {
-                                    return Some((t.session.clone(), Some(key)));
-                                }
+                // Keep the watched session's original birth key; only upgrade `None` by exact object match.
+                if let Some(w) = &mut watch {
+                    if w.key.is_none() {
+                        w.key = trefs.iter().find(|(_, _, ts)| **ts == w.session).map(|(tk, _, _)| *tk);
+                    }
+                }
+                let (before, before_key) = match &watch {
+                    Some(w) => (w.app.as_str(), w.key),
+                    None => ("", None),
+                };
+                let before_alive = before_key.is_some_and(|k| transports.iter().any(|t| t.key == k));
+                let picked_chosen = picked.as_ref().and_then(|p| {
+                    let (idx, key) = resolve_picked(&all, &trefs, &p.session, &p.app, p.key, name)?;
+                    Some((all[idx].clone(), key))
+                });
+                if news.sessions && picked.is_some() && picked_chosen.is_none() {
+                    picked = None;
+                }
+                let chosen: Option<(Session, Option<u64>)> = picked_chosen.or_else(|| {
+                    if let Ok(current) = m.GetCurrentSession() {
+                        let id = name(&current);
+                        let cur_known = watch.as_ref().filter(|w| w.session == current).and_then(|w| w.key);
+                        let cur_key = resolve_key(&trefs, &current, &id, cur_known);
+                        let cur_playing = current
+                            .GetPlaybackInfo()
+                            .and_then(|i| i.PlaybackStatus())
+                            .map(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                            .unwrap_or_else(|_| cur_key.and_then(|k| players.iter().find(|p| p.key == k)).is_some_and(|p| p.playing));
+                        let before_follow = if before_alive { (before, before_key) } else { ("", None) };
+                        if let Some(key) = follow_key((&id, cur_key, cur_playing), before_follow, &players, &quiet) {
+                            if let Some(t) = transports.iter().find(|t| t.key == key) {
+                                return Some((t.session.clone(), Some(key)));
                             }
-                            Some((current, cur_key))
-                        } else {
-                            let loud = |p: &&Player| !quiet.contains(&p.app);
-                            let key = players.iter().filter(loud).find(|p| p.playing).map(|p| p.key)?;
-                            let t = transports.iter().find(|t| t.key == key)?;
-                            Some((t.session.clone(), Some(key)))
                         }
-                    });
+                        Some((current, cur_key))
+                    } else {
+                        let loud = |p: &&Player| !quiet.contains(&p.app);
+                        let key = players.iter().filter(loud).find(|p| p.playing).map(|p| p.key)?;
+                        let t = transports.iter().find(|t| t.key == key)?;
+                        Some((t.session.clone(), Some(key)))
+                    }
+                });
                 // Without news of sessions they are the ones they were, whatever object Windows hands out for them.
                 let same = match (&watch, &chosen) {
                     (None, None) => true,
-                    (Some(w), Some((c, chosen_key))) => same_session(w.session == *c, (before_key, &before), (*chosen_key, &name(c)), news.sessions || turn),
+                    (Some(w), Some((c, chosen_key))) => same_session(w.session == *c, (before_key, before), (*chosen_key, &name(c)), news.sessions || turn),
                     _ => false,
                 };
                 if !same {
-                    watch = chosen.and_then(|(c, _)| Watch::new(c, &own).ok());
+                    watch = chosen.and_then(|(c, k)| Watch::new(c, k, &own).ok());
                     song = Default::default();
                     prev_playback = None;
+                    pending_refresh.clear();
                     again = false;
                     sought_at = None;
                     news.song = true;
@@ -518,9 +623,12 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                 // a browser forgets or delays `MediaPropertiesChanged`.
                 got = read(s, &song, &all).ok();
                 if let Some((t, _)) = &got {
-                    let cur = Playback::from_track(t);
+                    let cur = Playback::from_track(t, prev_playback);
                     let seeking = sought_at.is_some_and(|at| at.elapsed() < Duration::from_secs(2));
-                    if !news.song && should_refresh_song(prev_playback, cur, seeking) {
+                    if should_refresh_song(prev_playback, cur, seeking) {
+                        news.song = true;
+                        pending_refresh.arm();
+                    } else if !news.song && pending_refresh.due(Instant::now()) {
                         news.song = true;
                     }
                     prev_playback = Some(cur);
@@ -529,16 +637,22 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                     (news.song, again) = (true, true);
                 }
                 if news.song {
-                    if let Ok(p) = answer(s.TryGetMediaPropertiesAsync()) {
-                        let title = p.Title().map(|t| t.to_string()).unwrap_or_default();
-                        let artist = p.Artist().map(|t| t.to_string()).unwrap_or_default();
-                        let new = p.Thumbnail().ok().and_then(|t| cover(&t));
-                        // Keep the same picture object when nothing changed, so nothing is redrawn.
-                        let keep = song.0 == title && song.1 == artist && song.2.as_deref() == new.as_ref();
-                        if !keep {
-                            again &= song.0 == title && song.1 == artist;
-                            song = (title, artist, new.map(Arc::new));
+                    let now = Instant::now();
+                    match answer(s.TryGetMediaPropertiesAsync()) {
+                        Ok(p) => {
+                            let title = p.Title().map(|t| t.to_string()).unwrap_or_default();
+                            let artist = p.Artist().map(|t| t.to_string()).unwrap_or_default();
+                            let new = p.Thumbnail().ok().and_then(|t| cover(&t));
+                            let changed_track = !title.is_empty() && (title != song.0 || artist != song.1);
+                            // Keep the same picture object when nothing changed, so nothing is redrawn.
+                            let keep = song.0 == title && song.1 == artist && song.2.as_deref() == new.as_ref();
+                            if !keep {
+                                again &= song.0 == title && song.1 == artist;
+                                song = (title, artist, new.map(Arc::new));
+                            }
+                            pending_refresh.finish(true, changed_track, now);
                         }
+                        Err(_) => pending_refresh.finish(false, false, now),
                     }
                     if let Some((t, _)) = &mut got {
                         t.title = song.0.clone();
@@ -549,6 +663,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
             } else {
                 song = Default::default();
                 prev_playback = None;
+                pending_refresh.clear();
                 again = false;
                 sought_at = None;
             }
@@ -607,24 +722,93 @@ mod tests {
     #[test]
     fn refresh_song_detects_track_change_without_spamming_normal_or_live_playback() {
         let t0 = Instant::now();
-        let pb = |playing, position, duration, dt_ms| Playback { playing, position, duration, at: t0 + Duration::from_millis(dt_ms) };
-        let playing_a = pb(true, 40.0, 180.0, 0);
+        let pb = |prev, playing, position, duration, dt_ms| Playback::next(prev, playing, position, duration, t0 + Duration::from_millis(dt_ms));
+        let playing_a = pb(None, true, 40.0, 180.0, 0);
         // First observation on a session is already fetched by news.song.
         assert!(!should_refresh_song(None, playing_a, false));
         // Normal playback ticks and pausing do not re-read metadata.
-        assert!(!should_refresh_song(Some(playing_a), pb(true, 45.0, 180.0, 5_000), false));
-        assert!(!should_refresh_song(Some(playing_a), pb(false, 45.0, 180.0, 5_000), false));
+        assert!(!should_refresh_song(Some(playing_a), pb(Some(playing_a), true, 45.0, 180.0, 5_000), false));
+        assert!(!should_refresh_song(Some(playing_a), pb(Some(playing_a), false, 45.0, 180.0, 5_000), false));
         // Livestream DVR window growing at 1x speed does not spam async metadata reads.
-        assert!(!should_refresh_song(Some(pb(true, 118.0, 120.0, 0)), pb(true, 123.0, 125.0, 5_000), false));
+        let live0 = pb(None, true, 118.0, 120.0, 0);
+        assert!(!should_refresh_song(Some(live0), pb(Some(live0), true, 123.0, 125.0, 5_000), false));
         // Paused -> Playing refreshes metadata (catches switching from a paused tab to a playing one).
-        assert!(should_refresh_song(Some(pb(false, 40.0, 180.0, 0)), pb(true, 40.0, 180.0, 500), false));
+        let paused_a = pb(None, false, 40.0, 180.0, 0);
+        assert!(should_refresh_song(Some(paused_a), pb(Some(paused_a), true, 40.0, 180.0, 500), false));
         // Abrupt duration shrink or jump detects a new video even while continuously playing.
-        assert!(should_refresh_song(Some(playing_a), pb(true, 1.0, 15.0, 500), false));
-        assert!(should_refresh_song(Some(pb(true, 8.0, 15.0, 0)), pb(true, 1.0, 300.0, 500), false));
+        assert!(should_refresh_song(Some(playing_a), pb(Some(playing_a), true, 1.0, 15.0, 500), false));
+        let short_a = pb(None, true, 8.0, 15.0, 0);
+        assert!(should_refresh_song(Some(short_a), pb(Some(short_a), true, 1.0, 300.0, 500), false));
         // Timeline reset to start detects auto-next even when the next video has the exact same duration.
-        assert!(should_refresh_song(Some(pb(true, 14.0, 15.0, 0)), pb(true, 0.2, 15.0, 1_000), false));
+        let end_a = pb(None, true, 14.0, 15.0, 0);
+        assert!(should_refresh_song(Some(end_a), pb(Some(end_a), true, 0.2, 15.0, 1_000), false));
         // User's own Seek back to 0:00 on the same track does not trigger a spurious refresh.
-        assert!(!should_refresh_song(Some(playing_a), pb(true, 0.0, 180.0, 500), true));
+        assert!(!should_refresh_song(Some(playing_a), pb(Some(playing_a), true, 0.0, 180.0, 500), true));
+    }
+    #[test]
+    fn chunked_dvr_updates_do_not_spam_metadata_refresh() {
+        let t0 = Instant::now();
+        let mut prev = Playback::next(None, true, 115.0, 120.0, t0);
+        // 1-second timeline ticks with 5-second duration jumps (120, 120, 120, 120, 125, ...).
+        for sec in 1..=15u64 {
+            let dur = 120.0 + ((sec / 5) * 5) as f64;
+            let cur = Playback::next(Some(prev), true, 115.0 + sec as f64, dur, t0 + Duration::from_secs(sec));
+            assert!(!should_refresh_song(Some(prev), cur, false), "unexpected refresh at sec {sec}, dur {dur}");
+            prev = cur;
+        }
+        // Real jump to a much longer VOD still triggers refresh even after long duration stability.
+        let vod_jump = Playback::next(Some(prev), true, 40.0, 300.0, t0 + Duration::from_secs(16));
+        assert!(should_refresh_song(Some(prev), vod_jump, false));
+    }
+    #[test]
+    fn removed_browser_session_rebinds_instead_of_aliasing_surviving_sibling() {
+        // Two same-browser sessions A (id 10, key 1) and B (id 20, key 2).
+        let a = (10, "coccoc");
+        let b = (20, "coccoc");
+        let all_after = [b];
+        let transports_after = [(2u64, "coccoc", &b)];
+        // Watched session A kept its birth key (Some(1)); it must NOT adopt surviving B's key (Some(2)).
+        assert_eq!(resolve_key(&transports_after, &a, "coccoc", Some(1)), None);
+        let chosen_key = resolve_key(&transports_after, &b, "coccoc", None);
+        assert_eq!(chosen_key, Some(2));
+        assert!(!same_session(a == b, (Some(1), "coccoc"), (chosen_key, "coccoc"), true));
+        // Manually picked session A (key 1) must NOT resolve to surviving sibling B (key 2).
+        let name_of = |s: &(i32, &str)| s.1.to_string();
+        assert_eq!(resolve_picked(&all_after, &transports_after, &a, "coccoc", Some(1), name_of), None);
+        // When the picked session B (key 2) still exists, it resolves cleanly.
+        assert_eq!(resolve_picked(&all_after, &transports_after, &b, "coccoc", Some(2), name_of), Some((0, Some(2))));
+    }
+    #[test]
+    fn pending_refresh_retries_stale_and_failed_metadata_reads_with_bound() {
+        let t0 = Instant::now();
+        let mut pending = PendingRefresh::default();
+        // Case 1: Timeline reset detects track B, but first fetch still returns stale track A.
+        pending.arm();
+        pending.finish(true, false, t0);
+        // Too soon (< 800ms): wait for browser to settle.
+        assert!(!pending.due(t0 + Duration::from_millis(300)));
+        // After gap: retries and clears once track B arrives.
+        assert!(pending.due(t0 + Duration::from_secs(1)));
+        pending.finish(true, true, t0 + Duration::from_secs(1));
+        assert!(!pending.due(t0 + Duration::from_secs(5)));
+
+        // Case 2: First fetch after track change fails transiently (Err), second succeeds.
+        pending.arm();
+        pending.finish(false, false, t0 + Duration::from_secs(10));
+        assert!(pending.due(t0 + Duration::from_secs(11)));
+        pending.finish(true, true, t0 + Duration::from_secs(11));
+        assert!(!pending.due(t0 + Duration::from_secs(20)));
+
+        // Case 3: Genuine replay of the exact same song stops retrying after bounded attempts.
+        pending.arm();
+        for i in 0..REFRESH_ATTEMPTS {
+            let at = t0 + Duration::from_secs(30 + i as u64);
+            if i > 0 {
+                assert!(pending.due(at));
+            }
+            pending.finish(true, false, at);
+        }
+        assert!(!pending.due(t0 + Duration::from_secs(100)));
     }
     #[test]
     fn a_player_is_found_by_its_name_only_if_that_is_its_own() {
