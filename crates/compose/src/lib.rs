@@ -9,6 +9,7 @@ pub mod play;
 pub mod reading;
 mod springs;
 pub mod thumbs;
+pub mod toy3d;
 
 pub use gfx::{Gfx, Layer};
 pub use glass::{Backdrop, Glass, GlassStyle, Shape};

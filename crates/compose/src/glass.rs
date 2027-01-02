@@ -201,6 +201,16 @@ impl Glass {
         })
     }
 
+    /// The animated shape in overlay pixels, for visuals that follow the glass.
+    pub fn shape_props(&self) -> &CompositionPropertySet {
+        &self.props
+    }
+
+    /// Share the rounded clip and draw immediately behind the content.
+    pub fn insert_under_content(&self, v: &Visual) -> Result<()> {
+        self.content.Parent()?.Children()?.InsertBelow(v, &self.content)
+    }
+
     /// For glass that lies on other glass. The live backdrop only knows what is behind the window, so
     /// without this the text underneath would shine through. Call it before `style`.
     pub fn over(&self) -> Result<()> {
