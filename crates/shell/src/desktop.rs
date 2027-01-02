@@ -7,9 +7,10 @@ use crate::views;
 use crate::win;
 use smooth_compose::parts::Lens;
 use smooth_compose::play::Held;
+use smooth_compose::toy3d::{BuddyRig, CardSheen, Reaction, SparkleAtlas, SparkleBurst};
 use smooth_compose::{Backdrop, Bitmap, Gfx, GlassStyle, Layer};
 use smooth_core::config::Edge;
-use smooth_core::desktop::{clamp_box, grid_cols, slot_at, BODY_PAD, HEADER_H, MIN_W, TILE_W};
+use smooth_core::desktop::{clamp_box, expanded_folder_rect, folder_rect, grid_cols, normalize_buddy, slot_at, BoxMode, DesktopBox, BODY_PAD, HEADER_H, MIN_W, TILE_W};
 use smooth_core::{rect, Rect};
 use smooth_motion::Motion;
 use smooth_platform::util::Monitor;
@@ -29,9 +30,31 @@ pub const RESIZE_GRIP: f32 = 14.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeskZone {
     Spot(Place),
+    Buddy,
     Header,
     ResizeSe,
     Body,
+}
+
+/// Compute the displayed monitor-relative DIP rect for a desktop box according to its mode and fold state.
+pub fn box_display_rect(b: &DesktopBox, work: Rect, open_folder: Option<u32>) -> Rect {
+    match b.mode {
+        BoxMode::Fence => clamp_box(b.rect(), work, b.collapsed),
+        BoxMode::Folder => {
+            if open_folder == Some(b.id) {
+                expanded_folder_rect(b, work)
+            } else {
+                folder_rect(b, work)
+            }
+        }
+    }
+}
+
+struct ToyVisuals {
+    /// `(normalized_key, bitmap, dip_size, rig)` so sticker/size changes update cleanly without leaks.
+    buddy: Option<(String, Rc<Bitmap>, f32, BuddyRig)>,
+    sheen: Option<CardSheen>,
+    was_open_folder: bool,
 }
 
 pub struct DeskLayer {
@@ -49,6 +72,9 @@ pub struct DeskLayer {
     wall: Option<Layer>,
     lens: Lens,
     pub boxes: HashMap<u32, Surface>,
+    toys: HashMap<u32, ToyVisuals>,
+    atlas: Option<SparkleAtlas>,
+    bursts: Vec<SparkleBurst>,
     order: Vec<u32>,
     region: Vec<(i32, i32, i32, i32, i32)>,
     held: Option<Held>,
@@ -86,6 +112,9 @@ impl DeskLayer {
             wall: None,
             lens: Lens::new(gfx)?,
             boxes: HashMap::new(),
+            toys: HashMap::new(),
+            atlas: None,
+            bursts: vec![],
             order: vec![],
             region: vec![],
             held: None,
@@ -145,6 +174,15 @@ impl DeskLayer {
         for s in self.boxes.values_mut() {
             done = done.and(s.redo(&cx, &self.style));
         }
+        self.atlas = None;
+        self.bursts.clear();
+        for toy in self.toys.values_mut() {
+            if st.pal.edge.is_some() {
+                toy.sheen = None;
+            } else if let Some(sheen) = &toy.sheen {
+                let _ = sheen.settle();
+            }
+        }
         done
     }
 
@@ -163,9 +201,20 @@ impl DeskLayer {
             let _ = s.glass.settle();
             let _ = s.page.settle(self.scale);
         }
+        for toy in self.toys.values() {
+            if let Some((_, _, _, rig)) = &toy.buddy {
+                let _ = rig.settle();
+            }
+            if let Some(sheen) = &toy.sheen {
+                let _ = sheen.settle();
+            }
+        }
     }
 
     pub fn recover(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>) -> Result<()> {
+        self.toys.clear();
+        self.atlas = None;
+        self.bursts.clear();
         let r = self.restyle(st, motion, solid, wall);
         self.settle();
         r
@@ -185,40 +234,57 @@ impl DeskLayer {
             }
             keep
         });
+        self.toys.retain(|id, _| want_ids.contains(id));
         self.order = want_ids;
 
         let work = self.work_rect(st);
         let size = (self.m.w as f32, self.m.h as f32);
-        let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
         let mut failed = Ok(());
-        for b in active {
-            let r = clamp_box(b.rect(), work, b.collapsed);
-            let what = What::DesktopBox(b.id);
-            if let Some(s) = self.boxes.get_mut(&b.id) {
-                let spring = if active_box == Some(b.id) { None } else { motion.follow() };
-                if let Err(e) = s.update(&cx, &what, r, dirty, spring) {
-                    if failed.is_ok() {
-                        failed = Err(e);
-                    }
-                }
-            } else {
-                match Surface::new(&cx, &self.style, size, &what, r, (0.5, 0.0)) {
-                    Ok(s) => {
-                        let res = kids.InsertAtTop(&s.glass.root).and_then(|_| s.glass.show());
-                        if let Err(e) = res {
-                            if failed.is_ok() {
-                                failed = Err(e);
-                            }
-                        }
-                        self.boxes.insert(b.id, s);
-                    }
-                    Err(e) => {
+        {
+            let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
+            for b in &active {
+                let is_open_folder = b.mode == BoxMode::Folder && st.desk_open_folder == Some(b.id);
+                let r = box_display_rect(b, work, st.desk_open_folder);
+                let what = What::DesktopBox(b.id);
+                if let Some(s) = self.boxes.get_mut(&b.id) {
+                    let was_open = self.toys.get(&b.id).is_some_and(|t| t.was_open_folder);
+                    let spring = if active_box == Some(b.id) {
+                        None
+                    } else if !was_open && is_open_folder {
+                        motion.panel()
+                    } else if was_open && !is_open_folder {
+                        motion.retreat()
+                    } else {
+                        motion.follow()
+                    };
+                    if let Err(e) = s.update(&cx, &what, r, dirty, spring) {
                         if failed.is_ok() {
                             failed = Err(e);
                         }
                     }
+                } else {
+                    match Surface::new(&cx, &self.style, size, &what, r, (0.5, 0.0)) {
+                        Ok(s) => {
+                            let res = kids.InsertAtTop(&s.glass.root).and_then(|_| s.glass.show());
+                            if let Err(e) = res {
+                                if failed.is_ok() {
+                                    failed = Err(e);
+                                }
+                            }
+                            self.boxes.insert(b.id, s);
+                        }
+                        Err(e) => {
+                            if failed.is_ok() {
+                                failed = Err(e);
+                            }
+                        }
+                    }
                 }
             }
+        }
+        for b in &active {
+            let is_open_folder = b.mode == BoxMode::Folder && st.desk_open_folder == Some(b.id);
+            self.sync_toy(b, st, is_open_folder);
         }
 
         let was_shown = self.shown;
@@ -226,15 +292,72 @@ impl DeskLayer {
         failed.map(|()| !was_shown && self.shown)
     }
 
-    /// Update `desk_input` window region so only visible boxes accept mouse input and the rest of the desktop is click-through.
+    fn sync_toy(&mut self, b: &DesktopBox, st: &State, is_open_folder: bool) {
+        let Some(s) = self.boxes.get(&b.id) else { return };
+        let toy = self.toys.entry(b.id).or_insert_with(|| ToyVisuals { buddy: None, sheen: None, was_open_folder: is_open_folder });
+        toy.was_open_folder = is_open_folder;
+
+        if st.pal.edge.is_some() {
+            toy.sheen = None;
+        } else if toy.sheen.is_none() {
+            toy.sheen = CardSheen::new(&self.gfx, &s.glass).ok();
+        }
+
+        let compact_folder = b.mode == BoxMode::Folder && !is_open_folder;
+        let (dip_size, anchor_x, overhang_dip) = if compact_folder { (44.0, 0.5, 38.0) } else { (54.0, 0.5, 48.0) };
+        let min_y_px = (2.0 * self.scale).round();
+        let buddy_visible = !(b.mode == BoxMode::Fence && b.collapsed);
+        let key = normalize_buddy(&b.buddy);
+        let resolved = crate::buddies::resolve(&key, &st.desk_buddy_cache);
+
+        match resolved {
+            Some(bmp) => {
+                let reuse = toy.buddy.as_ref().is_some_and(|(old_key, old_bmp, _, _)| *old_key == key && Rc::ptr_eq(old_bmp, &bmp));
+                if reuse {
+                    if let Some((_, _, old_dip, rig)) = &mut toy.buddy {
+                        if (*old_dip - dip_size).abs() > f32::EPSILON && rig.set_bitmap(&bmp, dip_size, self.scale).is_ok() {
+                            *old_dip = dip_size;
+                        }
+                        let _ = rig.set_placement(anchor_x, overhang_dip, min_y_px, self.scale);
+                        let _ = rig.set_visible(buddy_visible);
+                    }
+                } else {
+                    toy.buddy = BuddyRig::new(&self.gfx, &s.glass, &bmp, dip_size, self.scale, anchor_x, overhang_dip, min_y_px).ok().map(|rig| {
+                        let _ = rig.set_visible(buddy_visible);
+                        (key, bmp, dip_size, rig)
+                    });
+                }
+            }
+            None => {
+                toy.buddy = None;
+            }
+        }
+    }
+
+    fn buddy_hit_rect(&self, st: &State, box_id: u32) -> Option<Rect> {
+        let b = st.cfg.desktop.boxes.iter().find(|b| b.id == box_id)?;
+        if b.mode == BoxMode::Fence && b.collapsed {
+            return None;
+        }
+        let s = self.boxes.get(&box_id)?;
+        let (_, _, _, rig) = self.toys.get(&box_id)?.buddy.as_ref()?;
+        Some(rig.hit_rect_dip(s.rect))
+    }
+
+    /// Update `desk_input` window region so only visible boxes (and peeking buddies) accept mouse input and the rest is click-through.
     fn mask(&mut self, st: &State) {
         let k = self.scale;
-        let mut v = Vec::with_capacity(self.order.len());
+        let mut v = Vec::with_capacity(self.order.len() * 2);
         for id in &self.order {
             if let Some(s) = self.boxes.get(id) {
                 let r = px(s.rect, k);
                 let radius = (views::radius(st, &s.what, (s.rect.w, s.rect.h)) * k) as i32;
                 v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, radius));
+                if let Some(br) = self.buddy_hit_rect(st, *id) {
+                    let bp = px(br, k);
+                    let brad = (br.w.min(br.h) * 0.25 * k) as i32;
+                    v.push((bp.x as i32, bp.y as i32, bp.right() as i32, bp.bottom() as i32, brad));
+                }
             }
         }
         if v.is_empty() {
@@ -284,20 +407,90 @@ impl DeskLayer {
     pub fn hit_zone(&self, st: &State, x: f32, y: f32) -> Option<(u32, DeskZone)> {
         for id in self.order.iter().rev() {
             let Some(s) = self.boxes.get(id) else { continue };
-            let Some((lx, ly)) = s.local(x, y) else { continue };
-            let collapsed = st.cfg.desktop.boxes.iter().find(|b| b.id == *id).is_some_and(|b| b.collapsed);
-            if !st.cfg.desktop.locked && !collapsed && lx >= s.rect.w - RESIZE_GRIP && ly >= s.rect.h - RESIZE_GRIP {
-                return Some((*id, DeskZone::ResizeSe));
+            if let Some((lx, ly)) = s.local(x, y) {
+                let b = st.cfg.desktop.boxes.iter().find(|b| b.id == *id);
+                let compact_folder = b.is_some_and(|b| b.mode == BoxMode::Folder && st.desk_open_folder != Some(*id));
+                let collapsed = b.is_some_and(|b| b.mode == BoxMode::Fence && b.collapsed);
+                if !st.cfg.desktop.locked && !collapsed && !compact_folder && lx >= s.rect.w - RESIZE_GRIP && ly >= s.rect.h - RESIZE_GRIP {
+                    return Some((*id, DeskZone::ResizeSe));
+                }
+                if let Some(place) = s.page.hit(lx, ly) {
+                    return Some((*id, DeskZone::Spot(place)));
+                }
+                if self.buddy_hit_rect(st, *id).is_some_and(|br| br.contains(x, y)) {
+                    return Some((*id, DeskZone::Buddy));
+                }
+                if ly < HEADER_H {
+                    return Some((*id, DeskZone::Header));
+                }
+                return Some((*id, DeskZone::Body));
             }
-            if let Some(place) = s.page.hit(lx, ly) {
-                return Some((*id, DeskZone::Spot(place)));
+            if self.buddy_hit_rect(st, *id).is_some_and(|br| br.contains(x, y)) {
+                return Some((*id, DeskZone::Buddy));
             }
-            if ly < HEADER_H {
-                return Some((*id, DeskZone::Header));
-            }
-            return Some((*id, DeskZone::Body));
         }
         None
+    }
+
+    /// Pure GPU hover update for a box's 3D buddy tilt and holographic card sheen (zero D2D repaints).
+    pub fn hover_toy(&self, st: &State, box_id: u32, pt_dip: (f32, f32), motion: Motion) {
+        let (Some(s), Some(toy)) = (self.boxes.get(&box_id), self.toys.get(&box_id)) else { return };
+        let lx = pt_dip.0 - s.rect.x;
+        let ly = pt_dip.1 - s.rect.y;
+        if let Some((_, _, _, rig)) = &toy.buddy {
+            let nx = ((lx / s.rect.w.max(1.0)) * 2.0 - 1.0).clamp(-1.0, 1.0);
+            let ny = ((ly / s.rect.h.max(1.0)) * 2.0 - 1.0).clamp(-1.0, 1.0);
+            let _ = rig.hover(nx, ny, motion);
+        }
+        if let Some(sheen) = &toy.sheen {
+            if st.pal.edge.is_none() && s.rect.contains(pt_dip.0, pt_dip.1) {
+                let b = st.cfg.desktop.boxes.iter().find(|b| b.id == box_id);
+                let accent = b.map_or(st.pal.accent, |b| views::desktop::box_accent(st, &b.color));
+                let radius_px = (s.rect.w.max(s.rect.h) * 0.42).clamp(80.0, 180.0) * self.scale;
+                let _ = sheen.move_to((lx * self.scale, ly * self.scale), radius_px, accent, st.pal.dark, motion);
+            } else {
+                let _ = sheen.hide(motion);
+            }
+        }
+    }
+
+    pub fn leave_toy(&self, box_id: u32, motion: Motion) {
+        let Some(toy) = self.toys.get(&box_id) else { return };
+        if let Some((_, _, _, rig)) = &toy.buddy {
+            let _ = rig.leave(motion);
+        }
+        if let Some(sheen) = &toy.sheen {
+            let _ = sheen.hide(motion);
+        }
+    }
+
+    pub fn lean_toy(&self, box_id: u32, deg: f32, motion: Motion) {
+        if let Some((_, _, _, rig)) = self.toys.get(&box_id).and_then(|t| t.buddy.as_ref()) {
+            let _ = rig.lean(deg, motion);
+        }
+    }
+
+    pub fn celebrate(&mut self, st: &State, box_id: u32, origin_dip: Option<(f32, f32)>, kind: Reaction, motion: Motion) {
+        let Some(s) = self.boxes.get(&box_id) else { return };
+        let b = st.cfg.desktop.boxes.iter().find(|b| b.id == box_id);
+        let buddy_visible = b.is_some_and(|b| !(b.mode == BoxMode::Fence && b.collapsed));
+        if buddy_visible {
+            if let Some((_, _, _, rig)) = self.toys.get(&box_id).and_then(|t| t.buddy.as_ref()) {
+                let _ = rig.celebrate(kind, motion);
+            }
+        }
+        if st.pal.edge.is_some() || motion.reduced {
+            return;
+        }
+        if self.atlas.as_ref().is_none_or(|a| a.generation() != self.gfx.generation()) {
+            self.atlas = SparkleAtlas::new(&self.gfx, self.scale).ok();
+        }
+        let Some(atlas) = &self.atlas else { return };
+        let (ox, oy) = origin_dip.unwrap_or((s.rect.cx(), s.rect.y + 12.0));
+        let accent = b.map_or(st.pal.accent, |b| views::desktop::box_accent(st, &b.color));
+        if let Ok(Some(burst)) = SparkleBurst::spawn(&self.gfx, &self.root, atlas, (ox * self.scale, oy * self.scale), accent, self.scale, motion) {
+            self.bursts.push(burst);
+        }
     }
 
     pub fn box_rect(&self, box_id: u32) -> Option<Rect> {
@@ -310,7 +503,8 @@ impl DeskLayer {
             let Some(s) = self.boxes.get(id) else { continue };
             let Some((lx, ly)) = s.local(x, y) else { continue };
             let Some(b) = st.cfg.desktop.boxes.iter().find(|b| b.id == *id) else { continue };
-            if b.collapsed {
+            let compact_folder = b.mode == BoxMode::Folder && st.desk_open_folder != Some(*id);
+            if compact_folder || (b.mode == BoxMode::Fence && b.collapsed) {
                 return Some((*id, Some(b.items.len())));
             }
             let body_w = (s.rect.w - 2.0 * BODY_PAD).max(1.0);
@@ -365,7 +559,8 @@ impl DeskLayer {
     }
 
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
-        let mut next: Option<Instant> = None;
+        self.bursts.retain(|b| b.until() > now);
+        let mut next: Option<Instant> = self.bursts.iter().map(SparkleBurst::until).min();
         for s in self.boxes.values_mut() {
             if let Some(t) = s.tick(now) {
                 next = Some(next.map_or(t, |n| n.min(t)));
@@ -380,5 +575,26 @@ impl Drop for DeskLayer {
         crate::drop::refuse(self.input);
         win::destroy(self.input);
         win::destroy(self.show);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smooth_core::desktop::{FOLDER_H, FOLDER_W};
+
+    #[test]
+    fn box_display_rect_handles_fence_folded_and_expanded_folder() {
+        let work = rect(0.0, 0.0, 1920.0, 1032.0);
+        let fence = DesktopBox { id: 1, x: 100.0, y: 120.0, w: 320.0, h: 260.0, mode: BoxMode::Fence, ..Default::default() };
+        assert_eq!(box_display_rect(&fence, work, None), rect(100.0, 120.0, 320.0, 260.0));
+
+        let mut folder = DesktopBox { id: 2, x: 200.0, y: 200.0, w: 340.0, h: 280.0, collapsed: true, mode: BoxMode::Folder, ..Default::default() };
+        assert_eq!(box_display_rect(&folder, work, None), rect(200.0, 200.0, FOLDER_W, FOLDER_H), "folder ignores collapsed flag");
+        let expanded = box_display_rect(&folder, work, Some(2));
+        assert_eq!((expanded.w, expanded.h), (340.0, 280.0));
+        assert!(expanded.x <= 200.0 && expanded.right() >= 200.0 + FOLDER_W);
+        folder.collapsed = false;
+        assert_eq!(box_display_rect(&folder, work, Some(99)), rect(200.0, 200.0, FOLDER_W, FOLDER_H));
     }
 }

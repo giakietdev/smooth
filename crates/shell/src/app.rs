@@ -720,6 +720,7 @@ impl App {
         }
         a.look_at_keyboard();
         a.look_for_drives();
+        a.preload_desk_buddies();
         a.arrived();
         if !a.st.cfg.general.welcomed && !run.hands_off {
             a.open(What::Welcome(0), None, None);
@@ -797,6 +798,14 @@ impl App {
 
     /// Repaint what changed and find out when something happens next.
     fn settle(&mut self) -> Option<Instant> {
+        let active_pop = match self.shown.menu.as_ref().map(|m| &m.what).or_else(|| self.panel()) {
+            Some(What::Menu(Menu::DesktopBox(id) | Menu::DesktopItem(id, _)) | What::DesktopPicker(id) | What::DesktopRename(id) | What::DesktopStyle(id)) => Some(*id),
+            _ => None,
+        };
+        if self.st.desk_active_popover != active_pop {
+            self.st.desk_active_popover = active_pop;
+            self.dirty |= topic::DESKTOP;
+        }
         if self.dirty != 0 {
             if self.dirty & topic::TRAY != 0 {
                 self.check_tray();
@@ -1935,6 +1944,9 @@ impl App {
                 let front = wins::root_owner(wins::foreground());
                 let known = self.st.owner.contains_key(&front);
                 let ours = front == 0 || self.screens.iter().any(|s| s.input == front) || self.desks.iter().any(|d| d.input == front);
+                if !ours {
+                    self.fold_desktop_folder();
+                }
                 self.sync_desktop_zorder();
                 if smooth_core::tasks::refresh_on_foreground(self.game, known, ours, !known && !ours && wins::stays(front)) {
                     self.after(Tick::Windows, 40);
@@ -2207,6 +2219,20 @@ impl App {
                     c.bar.start_button = StartButton::Picture;
                 }
             }),
+            Msg::ChosenDeskBuddy(box_id, path, pixels) => {
+                let key = smooth_core::desktop::normalize_buddy(&format!("file:{path}"));
+                if !key.is_empty() {
+                    self.st.desk_buddy_cache.insert(key.clone(), pixels.map(|p| Bitmap::new(p.w, p.h, p.bgra)));
+                    self.set(move |c| {
+                        smooth_core::desktop::set_box_buddy(&mut c.desktop.boxes, box_id, &key);
+                    });
+                    self.dirty |= topic::DESKTOP;
+                }
+            }
+            Msg::LoadedDeskBuddy(key, pixels) => {
+                self.st.desk_buddy_cache.insert(key, pixels.map(|p| Bitmap::new(p.w, p.h, p.bgra)));
+                self.dirty |= topic::DESKTOP;
+            }
             Msg::ChosenTool(t, path) => self.set(move |c| *c.tools.slot(t) = path.clone()),
             Msg::Kept(Ok(())) => self.say(tr("The settings are saved"), ""),
             Msg::Kept(Err(e)) => self.say(tr("That did not work"), &e),
@@ -2394,6 +2420,33 @@ impl App {
             d.sync_zorder(anchor);
         }
     }
+    /// Fold any currently unfolded `BoxMode::Folder` box back to its compact 2×2 tile.
+    pub fn fold_desktop_folder(&mut self) -> bool {
+        if self.st.desk_open_folder.take().is_some() {
+            self.dirty |= topic::DESKTOP;
+            true
+        } else {
+            false
+        }
+    }
+    /// Trigger the 3D mascot reaction + GPU sparkle burst on the `DeskLayer` owning `box_id`.
+    pub fn celebrate_desk_box(&mut self, box_id: u32, origin_dip: Option<(f32, f32)>, kind: smooth_compose::toy3d::Reaction) {
+        if let Some(d) = self.desks.iter_mut().find(|d| d.boxes.contains_key(&box_id)) {
+            d.celebrate(&self.st, box_id, origin_dip, kind, self.motion);
+        }
+    }
+    /// Queue background decoding for any `"file:<path>"` custom stickers present in `config.toml` and not yet cached.
+    pub fn preload_desk_buddies(&mut self) {
+        let mut missing = Vec::new();
+        for b in &self.st.cfg.desktop.boxes {
+            let key = smooth_core::desktop::normalize_buddy(&b.buddy);
+            if key.starts_with("file:") && !self.st.desk_buddy_cache.contains_key(&key) {
+                self.st.desk_buddy_cache.insert(key.clone(), None);
+                missing.push(key);
+            }
+        }
+        jobs::load_desk_buddies(&self.link, missing);
+    }
     /// Rebuild thumbnails, restyle all screens, and recover + settle every desktop layer after a graphics device reset.
     fn restyle_after_recover(&mut self) {
         let solid = self.solid();
@@ -2450,6 +2503,9 @@ impl App {
         self.cancel(Tick::StartGroup);
         self.st.tray_drag = None;
         self.st.desk_drop = None;
+        self.st.desk_open_folder = None;
+        self.st.desk_hovered_box = None;
+        self.st.desk_active_popover = None;
         self.gfx.recover();
         if self.build().is_ok() {
             if self.failed >= GIVE_BACK {
@@ -4016,6 +4072,24 @@ impl App {
         }
         if !was.desktop.enabled && now.desktop.enabled && self.desk_needs_wallpaper() {
             self.wallpaper();
+        }
+        if !now.desktop.enabled || now.desktop.hidden {
+            self.st.desk_open_folder = None;
+            self.st.desk_hovered_box = None;
+        } else {
+            if let Some(open_id) = self.st.desk_open_folder {
+                if !now.desktop.boxes.iter().any(|b| b.id == open_id && b.mode == smooth_core::desktop::BoxMode::Folder) {
+                    self.st.desk_open_folder = None;
+                }
+            }
+            if let Some(hov_id) = self.st.desk_hovered_box {
+                if !now.desktop.boxes.iter().any(|b| b.id == hov_id) {
+                    self.st.desk_hovered_box = None;
+                }
+            }
+        }
+        if was.desktop.boxes != now.desktop.boxes {
+            self.preload_desk_buddies();
         }
         if now.bar.zone(Island::Wallpaper).is_some() && was.bar.zone(Island::Wallpaper).is_none() {
             self.wallpaper();

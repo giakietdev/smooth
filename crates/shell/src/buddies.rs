@@ -1,5 +1,4 @@
 //! Embedded chibi peeking-mascot presets and custom sticker lookup for Desktop Glass Folders.
-#![allow(dead_code)] // Wired into DeskLayer in Milestone C3.
 
 use smooth_compose::Bitmap;
 use smooth_core::desktop::normalize_buddy;

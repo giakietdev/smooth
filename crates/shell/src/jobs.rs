@@ -126,6 +126,10 @@ pub enum Msg {
     DesktopChanged,
     Wallpapers(Vec<String>),
     ChosenIcon(String, String),
+    /// User picked a custom PNG sticker for a desktop box.
+    ChosenDeskBuddy(u32, String, Option<Pixels>),
+    /// Background load finished for a saved `"file:<path>"` desktop buddy.
+    LoadedDeskBuddy(String, Option<Pixels>),
     /// The drives that can be pulled out.
     Drives(Vec<os::drives::Drive>),
     /// Whether that one may be pulled out now.
@@ -829,6 +833,32 @@ pub fn choose_icon(link: &Link, id: String) {
     thread("icon", move || {
         if let Some(p) = crate::pick::picture() {
             link.send(os::image::load(&p, 16).map_or_else(|e| Msg::Kept(Err(e.message())), |_| Msg::ChosenIcon(id, p)));
+        }
+    });
+}
+
+/// Let the user pick a custom transparent PNG sticker for a Desktop Glass Folder.
+pub fn choose_desk_buddy(link: &Link, box_id: u32) {
+    let link = link.clone();
+    thread("desk-buddy", move || {
+        if let Some(p) = crate::pick::picture() {
+            let pixels = os::image::load(&p, 256).ok();
+            link.send(Msg::ChosenDeskBuddy(box_id, p, pixels));
+        }
+    });
+}
+
+/// Load saved `"file:<path>"` desktop stickers off the UI thread, falling back cleanly to `None` on errors.
+pub fn load_desk_buddies(link: &Link, keys: Vec<String>) {
+    if keys.is_empty() {
+        return;
+    }
+    let link = link.clone();
+    thread("desk-buddies", move || {
+        for key in keys {
+            let path = key.strip_prefix("file:").unwrap_or(&key);
+            let pixels = os::image::load(path, 256).ok();
+            link.send(Msg::LoadedDeskBuddy(key, pixels));
         }
     });
 }

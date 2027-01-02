@@ -6,6 +6,7 @@ use smooth_core::calendars::{self, Day};
 use smooth_core::color::{Color, Contrast, Palette};
 use smooth_core::config::{Agents, Animations, AppsOn, AtRest, Border, Calendar, Config, Corner, DateShows, Hide, Island, Previews, Profile, Saving, Several, Tool, TrayDrop};
 use smooth_core::date::{countdown, Date};
+use smooth_core::desktop::{BoxMode, BoxVibe};
 use smooth_core::edit::TextBox;
 use smooth_core::feeds::{Town, Weather};
 use smooth_core::habits::Habits;
@@ -446,6 +447,12 @@ pub enum Act {
     DesktopOpenStyle(u32),
     DesktopSetIcon(u32, String),
     DesktopSetColor(u32, String),
+    DesktopSetMode(u32, BoxMode),
+    DesktopSetVibe(u32, BoxVibe),
+    DesktopSetBuddy(u32, String),
+    DesktopPickBuddy(u32),
+    DesktopToggleFolder(u32),
+    DesktopPokeBuddy(u32),
     DesktopToggleApp(u32, String),
     DesktopRemoveItem(u32, usize),
     DesktopMoveToMonitor(u32, String),
@@ -782,6 +789,14 @@ pub struct State {
     pub tray: Vec<os::tray::Icon>,
     pub tray_drag: Option<TrayDrag>,
     pub desk_drop: Option<DeskDropVisual>,
+    /// Currently unfolded `BoxMode::Folder` box id (transient, never persisted).
+    pub desk_open_folder: Option<u32>,
+    /// Currently hovered desktop box id for auto-hiding header chrome (transient).
+    pub desk_hovered_box: Option<u32>,
+    /// Desktop box id currently owning an open menu or popover so header chrome stays visible.
+    pub desk_active_popover: Option<u32>,
+    /// Decoded custom PNG sticker cache keyed by `"file:<normalized_path>"`.
+    pub desk_buddy_cache: HashMap<String, Option<Rc<Bitmap>>>,
 
     pub weather: Option<Weather>,
     /// The day whose hours the weather shows.
@@ -987,6 +1002,10 @@ impl State {
             tray: vec![],
             tray_drag: None,
             desk_drop: None,
+            desk_open_folder: None,
+            desk_hovered_box: None,
+            desk_active_popover: None,
+            desk_buddy_cache: Default::default(),
             weather: None,
             forecast: 0,
             towns: vec![],

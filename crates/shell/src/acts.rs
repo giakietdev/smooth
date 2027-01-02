@@ -92,6 +92,11 @@ fn brings_nothing(a: &Act) -> bool {
             | Act::DesktopMoveToMonitor(..)
             | Act::DesktopSetIcon(..)
             | Act::DesktopSetColor(..)
+            | Act::DesktopSetMode(..)
+            | Act::DesktopSetVibe(..)
+            | Act::DesktopSetBuddy(..)
+            | Act::DesktopToggleFolder(_)
+            | Act::DesktopPokeBuddy(_)
     )
 }
 
@@ -114,6 +119,7 @@ impl App {
         });
     }
     pub fn show_desktop(&mut self) {
+        self.fold_desktop_folder();
         self.close(false);
         if !taskbar::toggle_desktop() {
             self.say(tr("Show desktop"), tr("That did not work"));
@@ -828,6 +834,10 @@ impl App {
                 });
             }
             Act::DesktopToggleHidden => {
+                let will_hide = !self.st.cfg.desktop.hidden;
+                if will_hide {
+                    self.fold_desktop_folder();
+                }
                 self.set(|c| {
                     c.desktop.hidden ^= true;
                     if !c.desktop.hidden {
@@ -846,12 +856,24 @@ impl App {
                 self.set(|c| c.desktop.locked ^= true);
             }
             Act::DesktopDelete(id) => {
+                if self.st.desk_open_folder == Some(id) {
+                    self.st.desk_open_folder = None;
+                }
+                if self.st.desk_hovered_box == Some(id) {
+                    self.st.desk_hovered_box = None;
+                }
                 self.set(|c| {
                     c.desktop.boxes.retain(|b| b.id != id);
                 });
             }
             Act::DesktopOpenItem(box_id, idx) => {
                 let item = self.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id).and_then(|b| b.items.get(idx)).cloned();
+                if item.is_some() {
+                    self.celebrate_desk_box(box_id, Some((at.x, at.y)), smooth_compose::toy3d::Reaction::Launch);
+                    if self.st.desk_open_folder == Some(box_id) {
+                        self.fold_desktop_folder();
+                    }
+                }
                 match item {
                     Some(smooth_core::desktop::DesktopItem::App { id }) => {
                         if win::held(VK_SHIFT) {
@@ -890,6 +912,42 @@ impl App {
                 self.set(|c| {
                     smooth_core::desktop::set_box_color(&mut c.desktop.boxes, id, &color);
                 });
+            }
+            Act::DesktopSetMode(id, mode) => {
+                if mode == smooth_core::desktop::BoxMode::Fence && self.st.desk_open_folder == Some(id) {
+                    self.fold_desktop_folder();
+                }
+                self.set(|c| {
+                    smooth_core::desktop::set_box_mode(&mut c.desktop.boxes, id, mode);
+                });
+            }
+            Act::DesktopSetVibe(id, vibe) => {
+                self.set(|c| {
+                    smooth_core::desktop::set_box_vibe(&mut c.desktop.boxes, id, vibe);
+                });
+            }
+            Act::DesktopSetBuddy(id, buddy) => {
+                self.set(|c| {
+                    smooth_core::desktop::set_box_buddy(&mut c.desktop.boxes, id, &buddy);
+                });
+                self.preload_desk_buddies();
+            }
+            Act::DesktopPickBuddy(id) => {
+                self.close(false);
+                jobs::choose_desk_buddy(&self.link, id);
+            }
+            Act::DesktopToggleFolder(id) => {
+                let is_folder = self.st.cfg.desktop.boxes.iter().any(|b| b.id == id && b.mode == smooth_core::desktop::BoxMode::Folder);
+                if !is_folder || self.st.desk_open_folder == Some(id) {
+                    self.fold_desktop_folder();
+                } else {
+                    self.st.desk_open_folder = Some(id);
+                    self.dirty |= topic::DESKTOP;
+                    self.celebrate_desk_box(id, None, smooth_compose::toy3d::Reaction::Sparkle);
+                }
+            }
+            Act::DesktopPokeBuddy(id) => {
+                self.celebrate_desk_box(id, Some((at.x, at.y)), smooth_compose::toy3d::Reaction::Heart);
             }
             Act::DesktopToggleApp(box_id, app_id) => {
                 self.set(|c| {
