@@ -524,6 +524,18 @@ pub fn draw_style(ui: &mut Ui, box_id: u32) {
     let mut a = ui.p.area().inset(14.0, 12.0);
     let mut head = a.cut_top(24.0);
     ui.icon_button(head.cut_right(24.0).center(24.0, 24.0), g::CLOSE, tr("Close"), Act::Close);
+    head.cut_right(4.0);
+    let sound_on = ui.st.cfg.desktop.buddy_sound;
+    let sound_r = head.cut_right(24.0).center(24.0, 24.0);
+    let sound_lbl = if sound_on { desk_text("Mascot sounds: On", "Âm thanh nhân vật: Bật") } else { desk_text("Mascot sounds: Off", "Âm thanh nhân vật: Tắt") };
+    if sound_on && ui.c.edge.is_none() {
+        ui.p.fill(sound_r, 12.0, accent.alpha(if ui.c.dark { 0.20 } else { 0.14 }));
+    }
+    ui.p.icon(if sound_on { g::VOLUME[2] } else { g::MUTE }, sound_r, 14.0, if sound_on { accent } else { ui.c.dim });
+    let sound_spot = ui.spot(sound_r, sound_lbl, 12.0, Act::DesktopToggleSound(box_id));
+    sound_spot.role = Role::Toggle(sound_on);
+    sound_spot.tip = Some(sound_lbl.into());
+    head.cut_right(4.0);
     ui.text(desk_text("Decorate box", "Trang trí khung"), head, 13.5, 600, ui.c.text);
 
     // 1. Box mode: Wide box | 2×2 folder | 3×3 folder

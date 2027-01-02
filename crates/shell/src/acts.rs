@@ -98,6 +98,7 @@ fn brings_nothing(a: &Act) -> bool {
             | Act::DesktopSetFolderGrid(..)
             | Act::DesktopSetVibe(..)
             | Act::DesktopSetBuddy(..)
+            | Act::DesktopToggleSound(_)
             | Act::DesktopToggleFolder(_)
             | Act::DesktopPokeBuddy(_)
     )
@@ -984,6 +985,9 @@ impl App {
                     smooth_core::desktop::set_box_buddy(&mut c.desktop.boxes, id, &buddy);
                 });
                 self.preload_desk_buddies();
+                if !buddy.trim().is_empty() {
+                    self.celebrate_desk_box(id, None, smooth_compose::toy3d::Reaction::Sparkle);
+                }
             }
             Act::DesktopPickBuddy(id) => {
                 self.close(false);
@@ -991,6 +995,16 @@ impl App {
                 let nonce = self.desk_buddy_nonce;
                 self.pending_buddy_pick = Some((nonce, id));
                 jobs::choose_desk_buddy(&self.link, nonce, id);
+            }
+            Act::DesktopToggleSound(id) => {
+                let mut enabled = false;
+                self.set(|c| {
+                    c.desktop.buddy_sound ^= true;
+                    enabled = c.desktop.buddy_sound;
+                });
+                if enabled {
+                    self.play_desk_sound(id, true);
+                }
             }
             Act::DesktopToggleFolder(id) => {
                 let is_folder = self.st.cfg.desktop.boxes.iter().any(|b| b.id == id && b.mode == smooth_core::desktop::BoxMode::Folder);

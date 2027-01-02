@@ -454,6 +454,7 @@ pub enum Act {
     DesktopSetVibe(u32, BoxVibe),
     DesktopSetBuddy(u32, String),
     DesktopPickBuddy(u32),
+    DesktopToggleSound(u32),
     DesktopToggleFolder(u32),
     DesktopPokeBuddy(u32),
     DesktopToggleApp(u32, String),

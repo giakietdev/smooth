@@ -3,9 +3,10 @@
 use crate::util::{process_path, take};
 use crate::Post;
 use smooth_core::hush::{out, Hush};
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{E_ACCESSDENIED, PROPERTYKEY};
@@ -326,12 +327,25 @@ impl Ears {
     }
 }
 
+static AUDIO_EPOCH: OnceLock<Instant> = OnceLock::new();
+static RINGING_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+const ALARM_GUARD_MS: u64 = 8_000;
+
+fn audio_now_ms() -> u64 {
+    AUDIO_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+fn is_valid_wav(wav: &[u8]) -> bool {
+    wav.len() >= 44 && &wav[0..4] == b"RIFF" && &wav[8..12] == b"WAVE"
+}
+
 /// The sound Windows plays for a new volume. Whoever has chosen none there hears none.
 fn chime() {
     let _ = unsafe { PlaySoundW(w!("SystemDefault"), None, SND_ALIAS | SND_ASYNC | SND_NODEFAULT | SND_SYSTEM) };
 }
 /// Ring like the alarm clock of Windows, for a few seconds or until told to stop.
 pub fn ring(on: bool) {
+    RINGING_UNTIL_MS.store(if on { audio_now_ms().saturating_add(ALARM_GUARD_MS) } else { 0 }, Relaxed);
     let file = HSTRING::from(crate::util::system("..\\Media\\Alarm01.wav"));
     let _ = unsafe {
         if on {
@@ -340,6 +354,16 @@ pub fn ring(on: bool) {
             PlaySoundW(None, None, SND_PURGE)
         }
     };
+}
+/// Play a short PCM WAV directly from static memory without touching disk.
+/// Skips playback while the timer alarm is actively ringing so playful UI effects never cut it off.
+pub fn play_wav_mem(wav: &'static [u8]) -> bool {
+    if !is_valid_wav(wav) || audio_now_ms() < RINGING_UNTIL_MS.load(Relaxed) {
+        return false;
+    }
+    // `PlaySoundW` with `SND_MEMORY | SND_ASYNC` reads the buffer on a background multimedia thread,
+    // so taking `&'static [u8]` statically guarantees the bytes stay alive until playback finishes.
+    unsafe { PlaySoundW(PCWSTR(wav.as_ptr() as *const u16), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT).as_bool() }
 }
 
 /// Runs until the sender is dropped.
@@ -782,5 +806,16 @@ mod tests {
         assert!(same_audio_app(a, b));
         assert!(!same_audio_app(a, other));
         assert!(!same_audio_app(r"C:\Apps\player.exe", r"C:\Apps\other.exe"));
+    }
+    #[test]
+    fn wav_validation_rejects_short_or_corrupt_buffers() {
+        assert!(!is_valid_wav(&[]));
+        assert!(!is_valid_wav(b"RIFF1234WAVE"));
+        let mut fake = vec![0u8; 44];
+        fake[0..4].copy_from_slice(b"RIFF");
+        fake[8..12].copy_from_slice(b"WAVE");
+        assert!(is_valid_wav(&fake));
+        fake[8..12].copy_from_slice(b"AVI ");
+        assert!(!is_valid_wav(&fake));
     }
 }

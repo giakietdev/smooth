@@ -381,7 +381,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "bar.locked",
             "bar.scrolling",
         ],
-        Page::Desktop => &["desktop.enabled", "desktop.hidden", "desktop.locked", "desktop.toggle_key", "desktop.snap", "desktop.opacity"],
+        Page::Desktop => &["desktop.enabled", "desktop.hidden", "desktop.locked", "desktop.toggle_key", "desktop.buddy_sound", "desktop.snap", "desktop.opacity"],
         Page::Islands => &[
             "bar.order",
             "bar.left",
@@ -763,6 +763,12 @@ fn desktop(l: &mut List) {
         desk_text("Quickly hide or show all desktop boxes", "Ẩn hoặc hiện nhanh toàn bộ khung trên màn hình nền"),
         cfg.toggle_key,
         |c| c.desktop.toggle_key ^= true,
+    );
+    l.toggle(
+        desk_text("Mascot & box sounds", "Âm thanh nhân vật & khung"),
+        desk_text("Play a short chibi sound when mascots or boxes react", "Phát tiếng dễ thương riêng theo nhân vật mỗi khi khung hoặc nhân vật bật hiệu ứng"),
+        cfg.buddy_sound,
+        |c| c.desktop.buddy_sound ^= true,
     );
     if st.contrast.is_none() && st.cfg.look.glass != Glass::Solid {
         let opacity = cfg.opacity.clamp(smooth_core::desktop::MIN_OPACITY, smooth_core::desktop::MAX_OPACITY);

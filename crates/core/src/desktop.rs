@@ -30,6 +30,7 @@ pub struct DesktopCfg {
     pub hidden: bool,
     pub locked: bool,
     pub toggle_key: bool,
+    pub buddy_sound: bool,
     pub snap: f32,
     pub opacity: f32,
     pub boxes: Vec<DesktopBox>,
@@ -37,7 +38,7 @@ pub struct DesktopCfg {
 
 impl Default for DesktopCfg {
     fn default() -> Self {
-        Self { enabled: false, hidden: false, locked: false, toggle_key: true, snap: DEFAULT_SNAP, opacity: DEFAULT_OPACITY, boxes: vec![] }
+        Self { enabled: false, hidden: false, locked: false, toggle_key: true, buddy_sound: true, snap: DEFAULT_SNAP, opacity: DEFAULT_OPACITY, boxes: vec![] }
     }
 }
 
@@ -896,5 +897,15 @@ buddy = "MOCHI"
         let e = expanded_folder_rect(&b, tiny);
         assert_eq!(f, tiny);
         assert_eq!(e, tiny);
+    }
+
+    #[test]
+    fn desktop_cfg_defaults_buddy_sound_to_true_for_legacy_toml() {
+        let cfg: DesktopCfg = toml::from_str("enabled = true\n").expect("legacy desktop config parses");
+        assert!(cfg.enabled);
+        assert!(cfg.buddy_sound);
+
+        let muted: DesktopCfg = toml::from_str("buddy_sound = false\n").expect("muted config parses");
+        assert!(!muted.buddy_sound);
     }
 }

@@ -473,6 +473,7 @@ pub struct App {
     desk_retry: u8,
     pub desk_buddy_nonce: u64,
     pub pending_buddy_pick: Option<(u64, u32)>,
+    last_buddy_sound: Option<Instant>,
     watching_outside: bool,
     quit: bool,
 }
@@ -698,6 +699,7 @@ impl App {
             desk_retry: 0,
             desk_buddy_nonce: 0,
             pending_buddy_pick: None,
+            last_buddy_sound: None,
             watching_outside: false,
             quit: false,
         };
@@ -2581,11 +2583,28 @@ impl App {
             false
         }
     }
+    /// Play the chibi sound associated with `box_id`'s mascot (or a subtle pop fallback),
+    /// respecting user toggle, system mute, DND/focus/screen-share quiet mode, and cooldown.
+    pub fn play_desk_sound(&mut self, box_id: u32, force: bool) {
+        if !self.st.cfg.desktop.buddy_sound || self.st.sound.muted || self.quiet() {
+            return;
+        }
+        let now = Instant::now();
+        if !force && self.last_buddy_sound.is_some_and(|t| now.duration_since(t) < Duration::from_millis(220)) {
+            return;
+        }
+        let Some(b) = self.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id) else { return };
+        let voice = crate::buddy_sound::BuddyVoice::from_buddy(&b.buddy);
+        if audio::play_wav_mem(crate::buddy_sound::wav(voice)) {
+            self.last_buddy_sound = Some(now);
+        }
+    }
     /// Trigger the 3D mascot reaction + GPU sparkle burst on the `DeskLayer` owning `box_id`.
     pub fn celebrate_desk_box(&mut self, box_id: u32, origin_dip: Option<(f32, f32)>, kind: smooth_compose::toy3d::Reaction) {
         if let Some(d) = self.desks.iter_mut().find(|d| d.boxes.contains_key(&box_id)) {
             d.celebrate(&self.st, box_id, origin_dip, kind, self.motion);
         }
+        self.play_desk_sound(box_id, false);
     }
     /// Trigger a tactile GPU bounce/hop on one app tile inside a desktop box.
     pub fn poke_desk_tile(&mut self, box_id: u32, key: &str, poke: crate::surface::Poke) {

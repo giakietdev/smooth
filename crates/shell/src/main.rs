@@ -3,6 +3,7 @@ mod acts;
 mod app;
 mod ask;
 mod buddies;
+mod buddy_sound;
 mod clips;
 mod desktop;
 mod drop;
