@@ -6,7 +6,7 @@ use std::fmt;
 /// Where releases come from.
 pub const REPO: &str = "giakietdev/smooth";
 /// Custom VN release revision on top of the upstream Cargo version (`0` = upstream build).
-pub const CUSTOM_REV: u32 = 1;
+pub const CUSTOM_REV: u32 = 2;
 /// The file of a release that is the program, for this processor. Older copies know the first name only.
 const FILE: &str = if cfg!(target_arch = "aarch64") { "smooth-arm64.exe" } else { "smooth.exe" };
 /// Nothing this program has a reason to be bigger than.
