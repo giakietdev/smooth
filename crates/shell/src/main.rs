@@ -2,6 +2,7 @@
 mod acts;
 mod app;
 mod ask;
+mod buddies;
 mod clips;
 mod desktop;
 mod drop;
