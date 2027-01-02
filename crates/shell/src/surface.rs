@@ -120,6 +120,9 @@ fn tile_shadow_opacity(shadow: Option<&DropShadow>, to: f32, time: Duration) {
 /// The scrolled part. It is painted in strips, and only the ones near the view exist.
 struct Body {
     clip: ContainerVisual,
+    inset: InsetClip,
+    /// Extra clip headroom (DIP) inside surrounding box padding so bouncy desktop tiles never clip at row 0/edges.
+    bleed: f32,
     scroller: ContainerVisual,
     strips: BTreeMap<i32, Layer>,
     /// Only during a drag. The tile and its label travel together in the scroller.
@@ -178,15 +181,30 @@ fn hover(cx: &Cx, area: (f32, f32), col: Color) -> Result<Frame> {
     }
 }
 
+/// Compute `(top, left, right, bottom)` `InsetClip` pixel insets for `Body`.
+/// Negative insets expand the clip into the surrounding `BODY_PAD` glass margin so Row 0 hover/hop
+/// animations and edge tilts stay unclipped while scrolled-past rows still clip cleanly below the header.
+fn body_clip_insets(bleed: f32, scroll: f32, limit: f32, k: f32) -> (f32, f32, f32, f32) {
+    if bleed <= 0.0 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let top = -((bleed - scroll).clamp(0.0, bleed)) * k;
+    let side = -(bleed * 0.5) * k;
+    let bottom = -((bleed - (limit - scroll)).clamp(0.0, bleed * 0.5)) * k;
+    (top, side, side, bottom)
+}
+
 impl Body {
     fn new(cx: &Cx, w: &What, host: &ContainerVisual, area: Rect, total: f32, day: Option<Date>) -> Result<Body> {
         let c = &cx.gfx.compositor;
         let k = cx.scale;
         let a = px(area, k);
+        let bleed = if matches!(w, What::DesktopBox(_)) { smooth_core::desktop::BODY_PAD } else { 0.0 };
         let clip = c.CreateContainerVisual()?;
         clip.SetOffset(Vector3 { X: a.x, Y: a.y, Z: 0.0 })?;
         clip.SetSize(Vector2 { X: a.w, Y: a.h })?;
-        clip.SetClip(&c.CreateInsetClip()?)?;
+        let inset = c.CreateInsetClip()?;
+        clip.SetClip(&inset)?;
         let scroller = c.CreateContainerVisual()?;
         clip.Children()?.InsertAtTop(&scroller)?;
         let hover_col = hover_color(cx, w);
@@ -197,8 +215,10 @@ impl Body {
         thumb.SetOpacity(0.0)?;
         clip.Children()?.InsertAtTop(&thumb)?;
         host.Children()?.InsertAtTop(&clip)?;
-        Ok(Body {
+        let b = Body {
             clip,
+            inset,
+            bleed,
             scroller,
             strips: BTreeMap::new(),
             pins: HashMap::new(),
@@ -219,10 +239,23 @@ impl Body {
             day,
             rtl: cx.st.rtl,
             out: Out::default(),
-        })
+        };
+        b.sync_clip(k)?;
+        Ok(b)
+    }
+    fn sync_clip(&self, k: f32) -> Result<()> {
+        if self.bleed <= 0.0 {
+            return Ok(());
+        }
+        let (top, left, right, bottom) = body_clip_insets(self.bleed, self.scroll, self.limit(), k);
+        self.inset.SetTopInset(top)?;
+        self.inset.SetLeftInset(left)?;
+        self.inset.SetRightInset(right)?;
+        self.inset.SetBottomInset(bottom)
     }
     fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
         let k = cx.scale;
+        self.sync_clip(k)?;
         let tile = tile(k);
         let last = ((self.total / tile).ceil() as i32 - 1).max(0);
         // All that comes past on the way.
@@ -1769,6 +1802,11 @@ mod tests {
         let s = Surface::new(&cx, &style, (1920.0, 1080.0), &What::DesktopBox(7), rect(40.0, 40.0, 320.0, 260.0), (0.5, 0.0)).unwrap();
         let body = s.page.body.as_ref().expect("desktop box builds scrollable body");
         assert_eq!(body.tiles.len(), 2, "each desktop item gets a GPU tile visual inside Body.scroller");
+        assert!((body.inset.TopInset().unwrap() + smooth_core::desktop::BODY_PAD).abs() < 1e-4, "row 0 gets negative top inset headroom inside BODY_PAD");
+        assert_eq!(body_clip_insets(12.0, 0.0, 100.0, 1.5), (-18.0, -9.0, -9.0, 0.0));
+        assert_eq!(body_clip_insets(12.0, 12.0, 100.0, 1.0), (0.0, -6.0, -6.0, 0.0));
+        assert_eq!(body_clip_insets(12.0, 100.0, 100.0, 1.0), (0.0, -6.0, -6.0, -6.0));
+        assert_eq!(body_clip_insets(0.0, 0.0, 100.0, 1.0), (0.0, 0.0, 0.0, 0.0));
         let key = body.out.spots[0].pic.clone().expect("desktop item spot carries sprite key");
         assert!(body.tiles.contains_key(&key));
 

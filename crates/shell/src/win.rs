@@ -55,6 +55,8 @@ pub enum Ev {
     Release(isize, Button, i32, i32),
     /// The mouse was taken away in the middle of a drag.
     Lost,
+    /// A global mouse button press observed while an expanded desktop folder is open (`x, y` screen pixels).
+    OutsideClick(i32, i32),
     Wheel(isize, Wheel, i32, i32),
     /// The first finger on a touch screen.
     Touch(isize, Touch, i32, i32),
@@ -166,6 +168,7 @@ thread_local! {
     static CALLED: Cell<bool> = const { Cell::new(false) };
     static WATCHED: Cell<isize> = const { Cell::new(0) };
     static ALLOW_DESK_ZORDER: Cell<bool> = const { Cell::new(false) };
+    static OUTSIDE_MOUSE: Cell<isize> = const { Cell::new(0) };
     static IDS: Cell<[u32; 3]> = const { Cell::new([0; 3]) };
     /// Tells us about the keyboard on the screen while we want it there.
     static PANE: RefCell<Option<(IFrameworkInputPane, u32)>> = const { RefCell::new(None) };
@@ -886,6 +889,49 @@ pub fn cancel_ime(h: isize) {
     }
 }
 
+/// Whether a `WH_MOUSE_LL` message represents a mouse button down that should fold an open desktop folder.
+fn is_outside_click_message(msg: u32) -> bool {
+    matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN)
+}
+
+unsafe extern "system" fn outside_mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code >= 0 && is_outside_click_message(w.0 as u32) && l.0 != 0 {
+        let pt = unsafe { (*(l.0 as *const MSLLHOOKSTRUCT)).pt };
+        push(Ev::OutsideClick(pt.x, pt.y));
+    }
+    unsafe { CallNextHookEx(None, code, w, l) }
+}
+
+/// Install or remove a temporary low-level mouse hook on the UI thread while a 2×2 desktop folder is open.
+/// Always passes clicks through (`CallNextHookEx`) and stays uninstalled (0 hooks, 0 idle CPU) whenever folded.
+pub fn watch_outside_click(on: bool) {
+    if on {
+        if OUTSIDE_MOUSE.get() == 0 {
+            if let Ok(h) = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(outside_mouse_hook), None, 0) } {
+                OUTSIDE_MOUSE.set(h.0 as isize);
+            }
+        }
+    } else {
+        let h = OUTSIDE_MOUSE.replace(0);
+        if h != 0 {
+            let _ = unsafe { UnhookWindowsHookEx(HHOOK(h as _)) };
+        }
+    }
+}
+
+/// Top-level root window currently underneath screen pixel `(x, y)`, or `0`.
+pub fn window_at(x: i32, y: i32) -> isize {
+    unsafe {
+        let h = WindowFromPoint(POINT { x, y });
+        if h.is_invalid() {
+            0
+        } else {
+            let root = GetAncestor(h, GA_ROOT);
+            id(if root.is_invalid() { h } else { root })
+        }
+    }
+}
+
 /// Whether an instance is running and has come far enough to be spoken to.
 pub fn there() -> bool {
     unsafe { FindWindowW(HOST, &home()).is_ok() }
@@ -913,6 +959,13 @@ mod tests {
             (answer(&mut q), q.rect)
         };
         assert_eq!((ask(10), ask(20)), ((true, icon), (false, [1, 2, 3, 4])));
+        assert!(is_outside_click_message(WM_LBUTTONDOWN));
+        assert!(is_outside_click_message(WM_RBUTTONDOWN));
+        assert!(is_outside_click_message(WM_MBUTTONDOWN));
+        assert!(is_outside_click_message(WM_XBUTTONDOWN));
+        assert!(!is_outside_click_message(WM_MOUSEMOVE));
+        assert!(!is_outside_click_message(WM_LBUTTONUP));
+        watch_outside_click(false);
         // What is not sent by Windows is not touched, wherever it points to.
         IDS.set([0xc123, 0, 0]);
         let mut q = MinRect { window: 10, rect: [0; 4] };

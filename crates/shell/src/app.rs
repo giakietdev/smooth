@@ -461,6 +461,7 @@ pub struct App {
     calendars_reminded_at: i64,
     /// Events already reminded as `(start, title)`, preventing duplicates on DST fallback or sync.
     reminded: HashSet<(i64, String)>,
+    watching_outside: bool,
     quit: bool,
 }
 
@@ -678,6 +679,7 @@ impl App {
             reminded_at: start_now,
             calendars_reminded_at: start_now,
             reminded: HashSet::new(),
+            watching_outside: false,
             quit: false,
         };
         a.tidy();
@@ -806,6 +808,7 @@ impl App {
             self.st.desk_active_popover = active_pop;
             self.dirty |= topic::DESKTOP;
         }
+        self.sync_outside_click();
         if self.dirty != 0 {
             if self.dirty & topic::TRAY != 0 {
                 self.check_tray();
@@ -1408,6 +1411,7 @@ impl App {
                 }
             }
             Ev::Shell(code, h) => self.shell(code, h),
+            Ev::OutsideClick(x, y) => self.outside_click(x, y),
             Ev::Clipboard => {
                 if self.st.cfg.feeds.clipboard {
                     let _ = self.to.clips.send(());
@@ -2424,9 +2428,34 @@ impl App {
             d.sync_zorder(anchor);
         }
     }
+    /// Keep the temporary outside-click mouse hook installed only while a 2×2 folder is unfolded.
+    fn sync_outside_click(&mut self) {
+        let want = self.st.desk_open_folder.is_some();
+        if self.watching_outside != want {
+            self.watching_outside = want;
+            win::watch_outside_click(want);
+        }
+    }
+    /// Fold an expanded 2×2 desktop folder when a click lands outside both the folder and its own popover/menu.
+    fn outside_click(&mut self, x: i32, y: i32) {
+        let Some(open_id) = self.st.desk_open_folder else { return };
+        let under = win::window_at(x, y);
+        let on_open_folder = self.desks.iter().any(|d| {
+            if under != d.input && under != d.show {
+                return false;
+            }
+            let (dx, dy) = d.desktop_point(x, y);
+            d.hit_zone(&self.st, dx, dy).is_some_and(|(id, _)| id == open_id)
+        });
+        let on_overlay = self.screens.iter().any(|s| under == s.input || under == s.show);
+        if should_fold_on_outside_click(self.st.desk_open_folder, self.st.desk_active_popover, on_open_folder, on_overlay) {
+            self.fold_desktop_folder();
+        }
+    }
     /// Fold any currently unfolded `BoxMode::Folder` box back to its compact 2×2 tile.
     pub fn fold_desktop_folder(&mut self) -> bool {
         if self.st.desk_open_folder.take().is_some() {
+            self.sync_outside_click();
             self.dirty |= topic::DESKTOP;
             true
         } else {
@@ -4198,6 +4227,8 @@ impl App {
         self.screen_time();
         self.save_now();
         audio::stop_listening();
+        win::watch_outside_click(false);
+        self.watching_outside = false;
         keys::stop();
         tray::stop();
         smooth_platform::indicator::stop();
@@ -4419,9 +4450,31 @@ fn should_announce_language_pill(enabled: bool, was: &keyboard::Now, now: &keybo
     enabled && was.id != 0 && now.id != 0 && was.id != now.id && was.window == now.window && now.layout().is_some()
 }
 
+/// Whether a global mouse press outside an expanded 2×2 folder should fold it back to compact mode.
+fn should_fold_on_outside_click(open_folder: Option<u32>, active_popover: Option<u32>, on_open_folder: bool, on_overlay: bool) -> bool {
+    let Some(open_id) = open_folder else { return false };
+    if on_open_folder {
+        return false;
+    }
+    if on_overlay && active_popover == Some(open_id) {
+        return false;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outside_click_folds_open_folder_except_on_self_or_own_popover() {
+        assert!(!should_fold_on_outside_click(None, None, false, false));
+        assert!(should_fold_on_outside_click(Some(4), None, false, false), "empty desktop click folds");
+        assert!(!should_fold_on_outside_click(Some(4), None, true, false), "click inside open folder keeps open");
+        assert!(!should_fold_on_outside_click(Some(4), Some(4), false, true), "click inside folder's own popover keeps open");
+        assert!(should_fold_on_outside_click(Some(4), Some(9), false, true), "click on another overlay/bar folds");
+        assert!(should_fold_on_outside_click(Some(4), Some(4), false, false), "click on desktop while popover is up folds");
+    }
 
     /// As Counter-Strike 2 does in exclusive full screen, with the window of Steam behind it.
     #[test]
