@@ -374,14 +374,11 @@ pub fn body_box(ui: &mut Ui, id: u32) {
         let icon_r = rect(cell.cx() - 20.0, cell.y + 8.0, 40.0, 40.0);
         let label_r = rect(cell.x + 4.0, cell.y + 57.0, (cell.w - 8.0).max(1.0), 26.0);
         let is_dragged = dragging == Some((id, idx));
-        let (base_key, bmp, name, running) = match item {
-            DesktopItem::App { id: app_id } => {
-                let is_running = ui.st.tasks.iter().any(|t| t.id.eq_ignore_ascii_case(app_id) && !t.windows.is_empty());
-                (format!("app:{app_id}"), ui.st.app_icon(app_id), ui.st.app_name(app_id), is_running)
-            }
+        let (base_key, name) = match item {
+            DesktopItem::App { id: app_id } => (format!("app:{app_id}"), ui.st.app_name(app_id)),
             DesktopItem::Path { path, label } => {
                 let shown = if label.is_empty() { path_label(path) } else { label.clone() };
-                (format!("path:{path}"), ui.st.icon(path), shown, false)
+                (format!("path:{path}"), shown)
             }
         };
         let occ = {
@@ -391,12 +388,21 @@ pub fn body_box(ui: &mut Ui, id: u32) {
             n
         };
         let sprite_key = item_sprite_key(id, item, occ);
-        let draw = match bmp {
-            Some(b) => Drawn::Icon(b, if is_dragged { 0.38 } else { 1.0 }),
-            None => Drawn::Letter(name.clone()),
-        };
-        ui.out.sprites.push(Sprite { key: sprite_key.clone(), r: icon_r, draw, badge: None, magnify: false });
+        // Only resolve/request icons and emit GPU sprites for cells visible in the current scroll strip.
+        // Spots stay registered across the full content so hit-testing works across strip boundaries.
         if ui.p.sees(cell) {
+            let (bmp, running) = match item {
+                DesktopItem::App { id: app_id } => {
+                    let is_running = ui.st.tasks.iter().any(|t| t.id.eq_ignore_ascii_case(app_id) && !t.windows.is_empty());
+                    (ui.st.app_icon(app_id), is_running)
+                }
+                DesktopItem::Path { path, .. } => (ui.st.icon(path), false),
+            };
+            let draw = match bmp {
+                Some(b) => Drawn::Icon(b, if is_dragged { 0.38 } else { 1.0 }),
+                None => Drawn::Letter(name.clone()),
+            };
+            ui.out.sprites.push(Sprite { key: sprite_key.clone(), r: icon_r, draw, badge: None, magnify: false });
             if is_dragged {
                 ui.p.stroke(cell.inset(4.0, 4.0), 10.0, 1.0, ui.c.faint);
             }
@@ -779,6 +785,33 @@ mod tests {
         let body_out = easel.draw(&st, crate::ui::tests::screen(1080.0), (body_rect.w, body_h), |ui| body_box(ui, 12));
         assert_eq!(body_out.spots.len(), 6);
         assert!(matches!(body_out.spots[0].act, Act::DesktopOpenItem(12, 0)));
+    }
+
+    #[test]
+    fn large_desktop_box_only_requests_icons_for_visible_strip() {
+        let easel = crate::ui::tests::Easel::new();
+        let mut st = crate::ui::tests::state();
+        let items: Vec<DesktopItem> = (0..600).map(|i| DesktopItem::App { id: format!("app.{i}") }).collect();
+        st.cfg.desktop.boxes.push(DesktopBox { id: 21, title: "Huge".into(), w: DEFAULT_W, h: DEFAULT_H, items, ..Default::default() });
+        let body_w = DEFAULT_W - 2.0 * BODY_PAD;
+        let cols = grid_cols(body_w);
+        let total_h = grid_content_h(600, cols);
+        let strip_h = 240.0;
+        let mut out = Out::default();
+        let layer = easel.gfx.layer().unwrap();
+        layer
+            .paint(body_w, strip_h, 1.0, |p| {
+                p.inner(rect(0.0, 0.0, body_w, total_h), |p| {
+                    let mut ui = Ui::new(p, &st, crate::ui::tests::screen(1080.0));
+                    body_box(&mut ui, 21);
+                    out = ui.done();
+                })
+            })
+            .unwrap();
+        let wanted = st.wanted.borrow().len();
+        assert_eq!(out.spots.len(), 600, "hit-test spots cover full scrolled grid");
+        assert!(wanted > 0 && wanted <= cols * 4, "only visible rows should request icons, got {wanted}");
+        assert_eq!(out.sprites.len(), wanted, "only visible rows should emit GPU sprites");
     }
 
     #[test]

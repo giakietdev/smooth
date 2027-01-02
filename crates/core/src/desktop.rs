@@ -40,25 +40,52 @@ impl Default for DesktopCfg {
     }
 }
 
+fn step_id(id: u32) -> u32 {
+    match id.wrapping_add(1) {
+        0 => 1,
+        n => n,
+    }
+}
+
+/// Allocate an unused non-zero ID starting at `start` with wraparound (`u32::MAX -> 1`).
+/// Guaranteed to terminate in at most `used.len() + 1` steps.
+fn alloc_id(used: &HashSet<u32>, start: u32) -> u32 {
+    let mut cand = if start == 0 { 1 } else { start };
+    for _ in 0..=used.len() {
+        if !used.contains(&cand) {
+            return cand;
+        }
+        cand = step_id(cand);
+    }
+    1
+}
+
 impl DesktopCfg {
     /// Next unused non-zero box id.
     pub fn next_id(&self) -> u32 {
-        self.boxes.iter().map(|b| b.id).max().unwrap_or(0).saturating_add(1).max(1)
+        let used: HashSet<u32> = self.boxes.iter().map(|b| b.id).filter(|&id| id != 0).collect();
+        let start = self.boxes.iter().map(|b| b.id).max().map_or(1, step_id);
+        alloc_id(&used, start)
     }
 
     pub fn repair(&mut self) {
         self.snap = if self.snap.is_finite() { self.snap.clamp(0.0, 48.0).round() } else { DEFAULT_SNAP };
         self.opacity = if self.opacity.is_finite() { self.opacity.clamp(MIN_OPACITY, MAX_OPACITY) } else { DEFAULT_OPACITY };
-        let mut used = HashSet::new();
-        let mut next = self.boxes.iter().map(|b| b.id).max().unwrap_or(0).saturating_add(1).max(1);
-        for b in &mut self.boxes {
+        let mut used = HashSet::with_capacity(self.boxes.len());
+        let mut needs_id = Vec::new();
+        for (i, b) in self.boxes.iter().enumerate() {
             if b.id == 0 || !used.insert(b.id) {
-                while !used.insert(next) {
-                    next = next.saturating_add(1).max(1);
-                }
-                b.id = next;
-                next = next.saturating_add(1).max(1);
+                needs_id.push(i);
             }
+        }
+        let mut cursor = used.iter().copied().max().map_or(1, step_id);
+        for i in needs_id {
+            let id = alloc_id(&used, cursor);
+            used.insert(id);
+            self.boxes[i].id = id;
+            cursor = step_id(id);
+        }
+        for b in &mut self.boxes {
             if !b.x.is_finite() {
                 b.x = 40.0;
             }
@@ -635,6 +662,30 @@ mod tests {
         assert!(!ids.contains(&0));
         assert_eq!((cfg.boxes[0].w, cfg.boxes[0].h, cfg.boxes[0].items.len()), (MIN_W, MIN_H, 1));
         assert_eq!((cfg.boxes[1].x, cfg.boxes[1].y), (40.0, 40.0));
+    }
+
+    #[test]
+    fn desktop_cfg_repair_and_next_id_handle_u32_max_wraparound() {
+        let mut cfg = DesktopCfg {
+            boxes: vec![
+                DesktopBox { id: u32::MAX, ..Default::default() },
+                DesktopBox { id: u32::MAX, ..Default::default() },
+                DesktopBox { id: 0, ..Default::default() },
+                DesktopBox { id: 1, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        cfg.repair();
+        let ids: Vec<u32> = cfg.boxes.iter().map(|b| b.id).collect();
+        assert_eq!(ids, vec![u32::MAX, 2, 3, 1]);
+        let unique: HashSet<u32> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), 4);
+        assert!(!unique.contains(&0));
+
+        let next = cfg.next_id();
+        assert_ne!(next, 0);
+        assert!(!unique.contains(&next));
+        assert_eq!(next, 4);
     }
 
     #[test]

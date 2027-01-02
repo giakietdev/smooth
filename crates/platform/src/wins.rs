@@ -134,6 +134,11 @@ thread_local! {
     static VIRTUAL_DESKTOPS: RefCell<Option<IVirtualDesktopManager>> = const { RefCell::new(None) };
 }
 
+/// Release any thread-local COM interfaces cached on the calling thread before COM/WinRT shutdown.
+pub fn clear_thread_com() {
+    VIRTUAL_DESKTOPS.with(|slot| *slot.borrow_mut() = None);
+}
+
 fn cached_query<T: Clone, E>(slot: &RefCell<Option<T>>, create: impl FnOnce() -> Option<T>, query: impl FnOnce(&T) -> std::result::Result<bool, E>) -> bool {
     let cached = slot.borrow().clone();
     let item = match cached {

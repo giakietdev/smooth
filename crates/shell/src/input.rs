@@ -310,6 +310,11 @@ impl App {
     fn moved(&mut self, h: isize, sx: i32, sy: i32) {
         if let Some(dn) = self.desk_index(h) {
             self.last = (sx, sy);
+            // If an elevated window swallowed `WM_LBUTTONUP`, end any stuck desktop drag cleanly.
+            if matches!(self.grab, Grab::DeskMove { .. } | Grab::DeskResize { .. } | Grab::DeskItem { .. } | Grab::DeskPress { button: Button::Left, .. }) && !win::left_button_held() {
+                win::capture(None);
+                self.let_go();
+            }
             let (x, y) = self.desks[dn].desktop_point(sx, sy);
             match &mut self.grab {
                 Grab::None => self.desk_point(dn, Some((x, y))),
@@ -874,6 +879,7 @@ impl App {
                             (self.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id && !(b.mode == smooth_core::desktop::BoxMode::Fence && b.collapsed)), self.desks[dn].box_rect(box_id))
                         {
                             win::capture(Some(h));
+                            win::watch_desk_drag(Some(h));
                             win::set_cursor(win::Cursor::ResizeSe);
                             let orig = if b.mode == smooth_core::desktop::BoxMode::Folder { (r.w, r.h) } else { (b.w, b.h) };
                             self.grab = Grab::DeskResize { win: h, box_id, start: (x, y), orig };
@@ -884,6 +890,7 @@ impl App {
                             let work = self.desks[dn].work_rect(&self.st);
                             let base = if b.mode == smooth_core::desktop::BoxMode::Folder { smooth_core::desktop::folder_rect(b, work) } else { r };
                             win::capture(Some(h));
+                            win::watch_desk_drag(Some(h));
                             win::set_cursor(win::Cursor::Move);
                             self.grab = Grab::DeskMove { win: h, box_id, grip: (x - base.x, y - base.y), orig: (b.x, b.y), last_x: x, lean: 0.0 };
                         }
@@ -901,6 +908,7 @@ impl App {
                             let folder_drag = matches!(spot.act, Act::DesktopToggleFolder(_)) && self.st.desk_open_folder != Some(box_id) && !self.st.cfg.desktop.locked;
                             self.desk_feel(dn, box_id, place, Some((x, y)));
                             win::capture(Some(h));
+                            win::watch_desk_drag(Some(h));
                             self.grab = Grab::DeskPress { win: h, box_id, place, label: spot.label, button, x, y, item, folder_drag };
                         }
                     }
@@ -1092,6 +1100,7 @@ impl App {
             let (x, y) = self.desks[dn].desktop_point(sx, sy);
             let monitor = self.desks[dn].m.id;
             let grab = std::mem::replace(&mut self.grab, Grab::None);
+            win::watch_desk_drag(None);
             win::capture(None);
             match grab {
                 Grab::DeskPress { win, box_id, place, label, button: b, .. } => {
@@ -1132,20 +1141,34 @@ impl App {
                 Grab::DeskMove { box_id, orig, .. } => {
                     self.desks[dn].lean_toy(box_id, 0.0, self.motion);
                     win::set_cursor(win::Cursor::Arrow);
-                    self.st.cfg.desktop.repair();
-                    if self.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id).is_some_and(|b| (b.x, b.y) != orig) {
-                        self.unsaved.config = true;
-                        self.after(Tick::Save, 400);
-                        self.dirty |= topic::DESKTOP;
+                    if button != Button::Left {
+                        if let Some(b) = self.st.cfg.desktop.boxes.iter_mut().find(|b| b.id == box_id) {
+                            (b.x, b.y) = orig;
+                            self.dirty |= topic::DESKTOP;
+                        }
+                    } else {
+                        self.st.cfg.desktop.repair();
+                        if self.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id).is_some_and(|b| (b.x, b.y) != orig) {
+                            self.unsaved.config = true;
+                            self.after(Tick::Save, 400);
+                            self.dirty |= topic::DESKTOP;
+                        }
                     }
                 }
                 Grab::DeskResize { box_id, orig, .. } => {
                     win::set_cursor(win::Cursor::Arrow);
-                    self.st.cfg.desktop.repair();
-                    if self.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id).is_some_and(|b| (b.w, b.h) != orig) {
-                        self.unsaved.config = true;
-                        self.after(Tick::Save, 400);
-                        self.dirty |= topic::DESKTOP;
+                    if button != Button::Left {
+                        if let Some(b) = self.st.cfg.desktop.boxes.iter_mut().find(|b| b.id == box_id) {
+                            (b.w, b.h) = orig;
+                            self.dirty |= topic::DESKTOP;
+                        }
+                    } else {
+                        self.st.cfg.desktop.repair();
+                        if self.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id).is_some_and(|b| (b.w, b.h) != orig) {
+                            self.unsaved.config = true;
+                            self.after(Tick::Save, 400);
+                            self.dirty |= topic::DESKTOP;
+                        }
                     }
                 }
                 _ => {}
@@ -1274,11 +1297,13 @@ impl App {
             }
             Grab::Tray => self.drop_tray(true),
             Grab::DeskPress { win, box_id, place, .. } => {
+                win::watch_desk_drag(None);
                 if let Some(dn) = self.desk_index(win) {
                     self.desk_feel(dn, box_id, place, None);
                 }
             }
             Grab::DeskMove { win, box_id, orig, .. } => {
+                win::watch_desk_drag(None);
                 if let Some(dn) = self.desk_index(win) {
                     self.desks[dn].lean_toy(box_id, 0.0, self.motion);
                 }
@@ -1291,6 +1316,7 @@ impl App {
                 }
             }
             Grab::DeskResize { box_id, orig, .. } => {
+                win::watch_desk_drag(None);
                 win::set_cursor(win::Cursor::Arrow);
                 self.st.cfg.desktop.repair();
                 if self.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id).is_some_and(|b| (b.w, b.h) != orig) {
@@ -1300,6 +1326,7 @@ impl App {
                 }
             }
             Grab::DeskItem { .. } => {
+                win::watch_desk_drag(None);
                 for d in &mut self.desks {
                     d.let_go();
                 }

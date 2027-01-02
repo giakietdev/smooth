@@ -33,6 +33,11 @@ pub fn preset(key: &str) -> Option<Rc<Bitmap>> {
     })
 }
 
+/// Drop cached preset bitmaps (and any attached Direct2D GPU bitmaps) before graphics/COM teardown.
+pub fn clear() {
+    PRESETS.with(|cache| cache.borrow_mut().clear());
+}
+
 /// Resolve an embedded preset or `"file:<path>"` custom sticker from `custom`, falling back safely to `None`.
 pub fn resolve(key: &str, custom: &HashMap<String, Option<Rc<Bitmap>>>) -> Option<Rc<Bitmap>> {
     let norm = normalize_buddy(key);
@@ -105,5 +110,10 @@ mod tests {
         assert!(resolve("   ", &custom).is_none());
         assert!(resolve("file:   ", &custom).is_none());
         assert!(resolve("not-a-buddy", &custom).is_none());
+
+        clear();
+        let reloaded = preset("cat").expect("preset decodes again after clear()");
+        assert_eq!((reloaded.w, reloaded.h), (192, 192));
+        clear();
     }
 }

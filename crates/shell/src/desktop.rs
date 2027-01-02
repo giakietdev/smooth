@@ -392,9 +392,11 @@ impl DeskLayer {
         }
     }
 
-    pub fn sync_zorder(&self, anchor: DeskZOrder) {
+    pub fn sync_zorder(&self, anchor: DeskZOrder) -> bool {
         if self.shown {
-            win::place_desktop_zorder(self.show, self.input, anchor);
+            win::place_desktop_zorder(self.show, self.input, anchor)
+        } else {
+            true
         }
     }
 
@@ -613,6 +615,15 @@ impl DeskLayer {
 
 impl Drop for DeskLayer {
     fn drop(&mut self) {
+        // Detach and release WinRT compositor visuals/animations before disconnecting the desktop target and HWNDs.
+        self.bursts.clear();
+        self.let_go();
+        self.toys.clear();
+        self.atlas = None;
+        self.boxes.clear();
+        self.wall = None;
+        let _ = self.root.Children().and_then(|c| c.RemoveAll());
+        let _ = self._target.SetRoot(None);
         crate::drop::refuse(self.input);
         win::destroy(self.input);
         win::destroy(self.show);

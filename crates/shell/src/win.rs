@@ -168,7 +168,9 @@ thread_local! {
     static CALLED: Cell<bool> = const { Cell::new(false) };
     static WATCHED: Cell<isize> = const { Cell::new(0) };
     static ALLOW_DESK_ZORDER: Cell<bool> = const { Cell::new(false) };
-    static OUTSIDE_MOUSE: Cell<isize> = const { Cell::new(0) };
+    static MOUSE_HOOK: Cell<isize> = const { Cell::new(0) };
+    static OUTSIDE_WATCH: Cell<bool> = const { Cell::new(false) };
+    static DESK_DRAG: Cell<isize> = const { Cell::new(0) };
     static IDS: Cell<[u32; 3]> = const { Cell::new([0; 3]) };
     /// Tells us about the keyboard on the screen while we want it there.
     static PANE: RefCell<Option<(IFrameworkInputPane, u32)>> = const { RefCell::new(None) };
@@ -650,27 +652,69 @@ pub fn desktop_pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
         Ok((id(show), id(input)))
     }
 }
+fn is_topmost_hwnd(w: HWND) -> bool {
+    unsafe { GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
+}
+
+fn demote_if_topmost(w: HWND, flags: SET_WINDOW_POS_FLAGS) -> bool {
+    if is_topmost_hwnd(w) {
+        let _ = unsafe { SetWindowPos(w, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags) };
+        true
+    } else {
+        false
+    }
+}
+
+struct DeskZOrderGuard(bool);
+impl Drop for DeskZOrderGuard {
+    fn drop(&mut self) {
+        ALLOW_DESK_ZORDER.set(self.0);
+    }
+}
+
 /// Reposition desktop-layer `input` and `show` windows according to `anchor` while briefly permitting
 /// Z-order changes through the `WM_WINDOWPOSCHANGING` guard.
-/// Note: `Above(w)` inserts directly after a verified non-topmost anchor (either the lowest visible
-/// normal app or, during Show Desktop on Windows 11 Build 26300, the immediate non-topmost sibling
-/// above `desktop_host`). If `Above(w)` fails because `w` vanished between scan and placement, fall
-/// back to `HWND_TOP` (top of the non-topmost band) without ever adding `WS_EX_TOPMOST`.
-pub fn place_desktop_zorder(show: isize, input: isize, anchor: smooth_platform::wins::DeskZOrder) {
-    let prev = ALLOW_DESK_ZORDER.replace(true);
-    let after = match anchor {
-        smooth_platform::wins::DeskZOrder::Above(w) => hwnd(w),
-        smooth_platform::wins::DeskZOrder::TopOfNormal => HWND_TOP,
-        smooth_platform::wins::DeskZOrder::Bottom => HWND_BOTTOM,
-    };
+/// Revalidates `Above(w)` against `WS_EX_TOPMOST` immediately before placement and explicitly demotes
+/// via `HWND_NOTOPMOST` if a race promoted either window. Returns `false` when an `Above(w)` anchor
+/// was stale or became topmost so callers can rescan with a fresh anchor.
+pub fn place_desktop_zorder(show: isize, input: isize, anchor: smooth_platform::wins::DeskZOrder) -> bool {
+    let _guard = DeskZOrderGuard(ALLOW_DESK_ZORDER.replace(true));
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    let in_h = hwnd(input);
+    let sh_h = hwnd(show);
+    let mut clean = true;
     unsafe {
-        if SetWindowPos(hwnd(input), Some(after), 0, 0, 0, 0, flags).is_err() && matches!(anchor, smooth_platform::wins::DeskZOrder::Above(_)) {
-            let _ = SetWindowPos(hwnd(input), Some(HWND_TOP), 0, 0, 0, 0, flags);
+        // `HWND_TOP` does not clear an already-set `WS_EX_TOPMOST`; explicitly demote first if needed.
+        demote_if_topmost(in_h, flags);
+        demote_if_topmost(sh_h, flags);
+
+        match anchor {
+            smooth_platform::wins::DeskZOrder::Above(w) => {
+                let anchor_h = hwnd(w);
+                let anchor_ok = w != 0 && IsWindow(Some(anchor_h)).as_bool() && !is_topmost_hwnd(anchor_h);
+                if anchor_ok && SetWindowPos(in_h, Some(anchor_h), 0, 0, 0, 0, flags).is_ok() && !is_topmost_hwnd(in_h) {
+                    // Placed cleanly behind a verified non-topmost anchor.
+                } else {
+                    // Anchor vanished or raced into `WS_EX_TOPMOST`: demote and place safely in normal band.
+                    clean = false;
+                    demote_if_topmost(in_h, flags);
+                    let _ = SetWindowPos(in_h, Some(HWND_TOP), 0, 0, 0, 0, flags);
+                }
+            }
+            smooth_platform::wins::DeskZOrder::TopOfNormal => {
+                let _ = SetWindowPos(in_h, Some(HWND_TOP), 0, 0, 0, 0, flags);
+            }
+            smooth_platform::wins::DeskZOrder::Bottom => {
+                let _ = SetWindowPos(in_h, Some(HWND_BOTTOM), 0, 0, 0, 0, flags);
+            }
         }
-        let _ = SetWindowPos(hwnd(show), Some(hwnd(input)), 0, 0, 0, 0, flags);
+        let _ = SetWindowPos(sh_h, Some(in_h), 0, 0, 0, 0, flags);
+        if demote_if_topmost(in_h, flags) | demote_if_topmost(sh_h, flags) {
+            let _ = SetWindowPos(sh_h, Some(in_h), 0, 0, 0, 0, flags);
+            clean = false;
+        }
     }
-    ALLOW_DESK_ZORDER.set(prev);
+    clean
 }
 fn takes_front(h: HWND) -> bool {
     unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 == 0 }
@@ -889,33 +933,83 @@ pub fn cancel_ime(h: isize) {
     }
 }
 
+/// Whether the physical left mouse button is currently down (guard against missed button-up over elevated windows).
+pub fn left_button_held() -> bool {
+    unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 }
+}
+
 /// Whether a `WH_MOUSE_LL` message represents a mouse button down that should fold an open desktop folder.
 fn is_outside_click_message(msg: u32) -> bool {
     matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN)
 }
 
-unsafe extern "system" fn outside_mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if code >= 0 && is_outside_click_message(w.0 as u32) && l.0 != 0 {
+unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code >= 0 && l.0 != 0 {
+        let msg = w.0 as u32;
         let pt = unsafe { (*(l.0 as *const MSLLHOOKSTRUCT)).pt };
-        push(Ev::OutsideClick(pt.x, pt.y));
+        let drag_win = DESK_DRAG.get();
+        if drag_win != 0 {
+            match msg {
+                WM_MOUSEMOVE => push(Ev::Move(drag_win, pt.x, pt.y)),
+                WM_LBUTTONUP => push(Ev::Release(drag_win, Button::Left, pt.x, pt.y)),
+                WM_RBUTTONDOWN | WM_MBUTTONDOWN => push(Ev::Release(drag_win, Button::Right, pt.x, pt.y)),
+                _ => {}
+            }
+        }
+        if OUTSIDE_WATCH.get() && is_outside_click_message(msg) {
+            push(Ev::OutsideClick(pt.x, pt.y));
+        }
     }
     unsafe { CallNextHookEx(None, code, w, l) }
 }
 
-/// Install or remove a temporary low-level mouse hook on the UI thread while a 2×2 desktop folder is open.
-/// Always passes clicks through (`CallNextHookEx`) and stays uninstalled (0 hooks, 0 idle CPU) whenever folded.
-pub fn watch_outside_click(on: bool) {
-    if on {
-        if OUTSIDE_MOUSE.get() == 0 {
-            if let Ok(h) = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(outside_mouse_hook), None, 0) } {
-                OUTSIDE_MOUSE.set(h.0 as isize);
+/// Synchronize the single UI-thread `WH_MOUSE_LL` hook with active temporary consumers
+/// (expanded 2×2 folder outside-click watcher and active non-activating desktop drags).
+/// Stays uninstalled (0 hooks, 0 idle CPU) whenever neither consumer is active.
+fn sync_mouse_hook() -> bool {
+    let want = OUTSIDE_WATCH.get() || DESK_DRAG.get() != 0;
+    if want {
+        if MOUSE_HOOK.get() == 0 {
+            if let Ok(h) = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0) } {
+                MOUSE_HOOK.set(h.0 as isize);
             }
         }
     } else {
-        let h = OUTSIDE_MOUSE.replace(0);
+        let h = MOUSE_HOOK.get();
         if h != 0 {
-            let _ = unsafe { UnhookWindowsHookEx(HHOOK(h as _)) };
+            match unsafe { UnhookWindowsHookEx(HHOOK(h as _)) } {
+                Ok(()) => MOUSE_HOOK.set(0),
+                Err(e) if e.code() == ERROR_INVALID_HOOK_HANDLE.to_hresult() => MOUSE_HOOK.set(0),
+                Err(_) => {}
+            }
         }
+    }
+    MOUSE_HOOK.get() != 0
+}
+
+/// Install or remove the temporary outside-click watcher while a 2×2 desktop folder is unfolded.
+/// Returns whether the underlying hook is actively installed for outside clicks.
+pub fn watch_outside_click(on: bool) -> bool {
+    OUTSIDE_WATCH.set(on);
+    let installed = sync_mouse_hook();
+    on && installed
+}
+
+/// Install or remove the temporary drag-only observer for non-activating `SmoothDesktop` drags,
+/// ensuring moves and button-up are delivered across click-through gaps and monitors.
+pub fn watch_desk_drag(win: Option<isize>) -> bool {
+    DESK_DRAG.set(win.unwrap_or(0));
+    let installed = sync_mouse_hook();
+    win.is_some() && installed
+}
+
+/// Release UI-thread hooks and COM interfaces held in thread-local storage before COM/WinRT shutdown.
+pub fn cleanup() {
+    OUTSIDE_WATCH.set(false);
+    DESK_DRAG.set(0);
+    sync_mouse_hook();
+    if let Some((pane, id)) = PANE.take() {
+        let _ = unsafe { pane.Unadvise(id) };
     }
 }
 
@@ -1060,11 +1154,26 @@ mod tests {
             let stale_id = id(hidden_prev);
             let _ = DestroyWindow(hidden_prev);
             let _ = SetWindowPos(host, Some(HWND_TOP), 0, 0, 0, 0, flags);
-            place_desktop_zorder(id(show), id(input), smooth_platform::wins::DeskZOrder::Above(stale_id));
+            assert!(!place_desktop_zorder(id(show), id(input), smooth_platform::wins::DeskZOrder::Above(stale_id)));
             assert!(is_above(input, show) && is_above(show, host), "stale anchor must fall back to HWND_TOP above host");
             assert!(!is_topmost(input) && !is_topmost(show), "stale anchor fallback must stay non-topmost");
 
-            for w in [normal, input, show, host] {
+            // TOCTOU promotion race: if the chosen anchor became WS_EX_TOPMOST before placement, refuse it and stay non-topmost.
+            let raced_top = make();
+            let _ = SetWindowPos(raced_top, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            assert!(is_topmost(raced_top), "precondition: raced anchor is topmost");
+            assert!(!place_desktop_zorder(id(show), id(input), smooth_platform::wins::DeskZOrder::Above(id(raced_top))));
+            assert!(!is_topmost(input) && !is_topmost(show), "raced topmost anchor must never promote desktop pair");
+
+            // Explicit demotion: if desktop pair somehow gained WS_EX_TOPMOST, TopOfNormal demotes both via HWND_NOTOPMOST.
+            let _ = SetWindowPos(input, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            let _ = SetWindowPos(show, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            assert!(is_topmost(input) && is_topmost(show));
+            assert!(place_desktop_zorder(id(show), id(input), smooth_platform::wins::DeskZOrder::TopOfNormal));
+            assert!(!is_topmost(input) && !is_topmost(show), "TopOfNormal must explicitly demote topmost desktop pair");
+            assert!(is_above(input, show) && is_above(show, host));
+
+            for w in [raced_top, normal, input, show, host] {
                 let _ = DestroyWindow(w);
             }
         }

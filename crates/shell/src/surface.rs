@@ -125,6 +125,9 @@ struct Body {
     bleed: f32,
     scroller: ContainerVisual,
     strips: BTreeMap<i32, Layer>,
+    /// Per-strip interactive GPU sprites so multi-strip scrolling keeps visible tiles alive across strips
+    /// while far-away evicted strips release their GPU `BodyTile` layers.
+    strip_sprites: BTreeMap<i32, Vec<Sprite>>,
     /// Only during a drag. The tile and its label travel together in the scroller.
     pins: HashMap<Tile, (Layer, Rect, bool)>,
     /// Interactive GPU icon layers inside the scroller (kept above `hover`, clipped by `clip`).
@@ -221,6 +224,7 @@ impl Body {
             bleed,
             scroller,
             strips: BTreeMap::new(),
+            strip_sprites: BTreeMap::new(),
             pins: HashMap::new(),
             tiles: HashMap::new(),
             hovered_tile: RefCell::new(None),
@@ -263,6 +267,7 @@ impl Body {
         let from = (((top - tile * 0.5) / tile).floor() as i32).clamp(0, last);
         let to = (((end + self.area.h + tile * 0.5) / tile).floor() as i32).clamp(0, last);
         let kids = self.scroller.Children()?;
+        let before_strips = self.strips.len();
         self.strips.retain(|i, l| {
             let keep = (from - !again as i32..=to + !again as i32).contains(i);
             if !keep {
@@ -270,6 +275,8 @@ impl Body {
             }
             keep
         });
+        self.strip_sprites.retain(|i, _| self.strips.contains_key(i));
+        let evicted = self.strips.len() != before_strips;
         let want_hover = hover_color(cx, w);
         if want_hover != self.hover_col {
             self.hover.color(cx.gfx, want_hover)?;
@@ -288,6 +295,7 @@ impl Body {
             }
             let l = &self.strips[&i];
             let out = &mut self.out;
+            let mut sprites = Vec::new();
             l.paint(self.area.w, h, k, |p| {
                 p.inner(rect(0.0, -y, self.area.w, self.total), |p| {
                     let mut ui = Ui::new(p, cx.st, cx.ctx);
@@ -296,9 +304,16 @@ impl Body {
                     } else {
                         views::body(&mut ui, w);
                     }
-                    *out = ui.done();
+                    let mut done = ui.done();
+                    sprites = std::mem::take(&mut done.sprites);
+                    *out = done;
                 })
             })?;
+            if sprites.is_empty() {
+                self.strip_sprites.remove(&i);
+            } else {
+                self.strip_sprites.insert(i, sprites);
+            }
             if fresh {
                 let top = (y * k).round();
                 l.visual.SetOffset(Vector3 { X: 0.0, Y: top, Z: 0.0 })?;
@@ -308,7 +323,7 @@ impl Body {
                 kids.InsertAtBottom(&l.visual)?;
             }
         }
-        if painted {
+        if painted || evicted {
             self.sync_tiles(cx)?;
         }
         if !self.pins.is_empty() || !self.out.pin_cells.is_empty() && cx.st.pin_drag.is_some() {
@@ -346,14 +361,17 @@ impl Body {
         Ok(())
     }
     fn sync_tiles(&mut self, cx: &Cx) -> Result<()> {
-        if self.tiles.is_empty() && self.out.sprites.is_empty() {
+        if self.tiles.is_empty() && self.strip_sprites.is_empty() {
             return Ok(());
         }
         let k = cx.scale;
         let kids = self.scroller.Children()?;
         let first = self.tiles.is_empty();
         let mut old = std::mem::take(&mut self.tiles);
-        for s in &self.out.sprites {
+        for s in self.strip_sprites.values().flatten() {
+            if self.tiles.contains_key(&s.key) {
+                continue;
+            }
             let r = px(s.r, k);
             let prev = old.remove(&s.key);
             let fresh = prev.is_none();

@@ -2035,7 +2035,10 @@ impl App {
             Msg::Dropped(all, after) => self.pin_dropped(&all, after.as_deref()),
             Msg::Icon(k, p) => {
                 let picture = p.map(|p| Bitmap::new(p.w, p.h, p.bgra));
-                if apply_icon(&mut st.icons.borrow_mut(), &mut self.icon_retries, k, picture, Instant::now()) {
+                let st = &self.st;
+                let desks = &self.desks;
+                let active = || active_icon_keys(st, desks);
+                if apply_icon_preserving(&mut st.icons.borrow_mut(), &mut self.icon_retries, k, picture, Instant::now(), active) {
                     self.dirty |= topic::ICONS;
                 }
                 self.schedule_icon_retry();
@@ -2438,17 +2441,22 @@ impl App {
             return;
         }
         let skip: Vec<isize> = self.desks.iter().flat_map(|d| [d.show, d.input]).collect();
-        let anchor = wins::desktop_zorder_anchor(&skip);
-        for d in &self.desks {
-            d.sync_zorder(anchor);
+        for _ in 0..2 {
+            let anchor = wins::desktop_zorder_anchor(&skip);
+            let mut all_clean = true;
+            for d in &self.desks {
+                all_clean &= d.sync_zorder(anchor);
+            }
+            if all_clean {
+                break;
+            }
         }
     }
     /// Keep the temporary outside-click mouse hook installed only while a 2×2 folder is unfolded.
     fn sync_outside_click(&mut self) {
         let want = self.st.desk_open_folder.is_some();
         if self.watching_outside != want {
-            self.watching_outside = want;
-            win::watch_outside_click(want);
+            self.watching_outside = win::watch_outside_click(want);
         }
     }
     /// Fold an expanded 2×2 desktop folder when a click lands outside both the folder and its own popover/menu.
@@ -2549,6 +2557,8 @@ impl App {
     }
     pub fn start_over(&mut self) {
         self.end_peek();
+        win::watch_desk_drag(None);
+        win::capture(None);
         (self.shown, self.hover, self.desk_hover, self.edge, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None, None, None);
         self.st.keys = None;
         self.grab = crate::input::Grab::None;
@@ -2558,6 +2568,7 @@ impl App {
         self.st.tray_drag = None;
         self.st.desk_drop = None;
         self.st.desk_open_folder = None;
+        self.watching_outside = win::watch_outside_click(false);
         self.st.desk_hovered_box = None;
         self.st.desk_active_popover = None;
         self.gfx.recover();
@@ -4235,6 +4246,10 @@ impl App {
         self.quit = true;
     }
     fn leave(&mut self) {
+        // Remove UI-thread mouse hooks before any blocking shutdown I/O (`save_now`) so Windows never times out a hook.
+        win::watch_desk_drag(None);
+        self.watching_outside = win::watch_outside_click(false);
+        win::capture(None);
         self.end_peek();
         wins::let_banner();
         // From now on nobody is told that this copy is running, so another one can take its place.
@@ -4242,14 +4257,20 @@ impl App {
         self.screen_time();
         self.save_now();
         audio::stop_listening();
-        win::watch_outside_click(false);
-        self.watching_outside = false;
         keys::stop();
         tray::stop();
         smooth_platform::indicator::stop();
         self.tray_hover.end();
+        // Drop GPU/D2D bitmap caches, desktop visuals, overlay surfaces, and UI-thread COM caches
+        // before dispatcher queue and apartment teardown.
+        crate::buddies::clear();
+        self.st.desk_buddy_cache.clear();
+        self.st.icons.borrow_mut().clear();
+        self.walls.clear();
         self.desks.clear();
         self.screens.clear();
+        win::cleanup();
+        wins::clear_thread_com();
         if !self.run.trial {
             taskbar::give_back(Duration::from_secs(2));
             self.rooms.clone().follow_soon();
@@ -4300,15 +4321,71 @@ fn taken(covered: &[isize], screen: isize) -> bool {
     covered.is_empty() || covered.contains(&screen)
 }
 
+struct RoGuard;
+impl Drop for RoGuard {
+    fn drop(&mut self) {
+        unsafe { RoUninitialize() };
+    }
+}
+
+struct OleGuard;
+impl Drop for OleGuard {
+    fn drop(&mut self) {
+        unsafe { windows::Win32::System::Ole::OleUninitialize() };
+    }
+}
+
+struct QueueGuard(Option<windows::System::DispatcherQueueController>);
+impl QueueGuard {
+    /// Drain `ShutdownQueueAsync` while pumping messages as required for `DQTYPE_THREAD_CURRENT`.
+    fn shutdown(&mut self) {
+        let Some(queue) = self.0.take() else { return };
+        if let Ok(action) = queue.ShutdownQueueAsync() {
+            let until = Instant::now() + Duration::from_secs(2);
+            // WinRT `AsyncStatus::Started` has raw value `0`.
+            while action.Status().is_ok_and(|s| s.0 == 0) && Instant::now() < until {
+                unsafe {
+                    let mut m = MSG::default();
+                    let mut pumped = false;
+                    while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                        pumped = true;
+                        let _ = TranslateMessage(&m);
+                        DispatchMessageW(&m);
+                    }
+                    if !pumped {
+                        let _ = MsgWaitForMultipleObjects(None, false, 10, QS_ALLINPUT);
+                    }
+                }
+            }
+            let _ = action.Close();
+        }
+        drop(queue);
+    }
+}
+impl Drop for QueueGuard {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 /// Start the interface and stay in it until the end.
 pub fn start(run: Run) -> Result<()> {
     unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+    let _ro = RoGuard;
     // Animations need it for as long as the thread runs.
-    let _queue =
-        unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
+    let mut queue = QueueGuard(Some(unsafe {
+        CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?
+    }));
     // For dragging things onto the bar.
     unsafe { windows::Win32::System::Ole::OleInitialize(None)? };
-    App::new(run)?.main_loop();
+    let _ole = OleGuard;
+    {
+        let mut app = App::new(run)?;
+        app.main_loop();
+    }
+    // Drain the current-thread dispatcher queue while OLE and WinRT are still live,
+    // then `_ole` calls `OleUninitialize` and `_ro` calls `RoUninitialize`.
+    queue.shutdown();
     Ok(())
 }
 
@@ -4351,15 +4428,84 @@ fn due_icon_reloads(icons: &HashMap<String, Option<Rc<Bitmap>>>, retries: &mut s
     due
 }
 
+/// Collect icon keys currently needed by rendered taskbar/desktop surfaces so cache eviction
+/// never evicts active icons and cannot trigger reload/evict thrashing at rest.
+fn active_icon_keys(st: &State, desks: &[crate::desktop::DeskLayer]) -> HashSet<String> {
+    let mut keep = HashSet::new();
+    let add_app = |keep: &mut HashSet<String>, id: &str| {
+        let resolved = st.profile(id).map_or(id, |p| if p.icon.is_empty() { &p.app } else { &p.icon });
+        keep.insert(resolved.to_owned());
+        if let Some(custom) = st.cfg.bar.icons.get(id) {
+            keep.insert(custom.clone());
+        }
+    };
+    for t in &st.tasks {
+        add_app(&mut keep, &t.id);
+    }
+    for pin in st.pins() {
+        add_app(&mut keep, pin);
+    }
+    for d in desks {
+        for (&box_id, surf) in &d.boxes {
+            let Some(b) = st.cfg.desktop.boxes.iter().find(|b| b.id == box_id) else { continue };
+            let compact = b.mode == smooth_core::desktop::BoxMode::Folder && st.desk_open_folder != Some(box_id);
+            if compact {
+                for item in b.items.iter().take(4) {
+                    match item {
+                        smooth_core::desktop::DesktopItem::App { id } => add_app(&mut keep, id),
+                        smooth_core::desktop::DesktopItem::Path { path, .. } => {
+                            keep.insert(path.clone());
+                        }
+                    }
+                }
+                continue;
+            }
+            let body_w = (surf.rect.w - 2.0 * smooth_core::desktop::BODY_PAD).max(1.0);
+            let cols = smooth_core::desktop::grid_cols(body_w);
+            let scroll = surf.page.body_scroll();
+            let top_row = ((scroll - 480.0).max(0.0) / smooth_core::desktop::TILE_H).floor() as usize;
+            let bot_row = ((scroll + surf.rect.h + 480.0).max(0.0) / smooth_core::desktop::TILE_H).ceil() as usize;
+            let start = top_row.saturating_mul(cols).min(b.items.len());
+            let end = bot_row.saturating_add(1).saturating_mul(cols).min(b.items.len());
+            for item in &b.items[start..end] {
+                match item {
+                    smooth_core::desktop::DesktopItem::App { id } => add_app(&mut keep, id),
+                    smooth_core::desktop::DesktopItem::Path { path, .. } => {
+                        keep.insert(path.clone());
+                    }
+                }
+            }
+        }
+    }
+    keep
+}
+
 /// Apply a completed icon load without clobbering an existing picture or poisoning an evicted slot.
 /// Returns `true` when the cache gained a picture and views need repainting.
+#[cfg(test)]
 fn apply_icon(icons: &mut HashMap<String, Option<Rc<Bitmap>>>, retries: &mut smooth_core::icons::Retries, key: String, picture: Option<Rc<Bitmap>>, now: Instant) -> bool {
+    apply_icon_preserving(icons, retries, key, picture, now, HashSet::new)
+}
+
+/// Apply a completed icon load while preserving tray icons, in-flight entries (`None`), and
+/// currently active rendered surfaces (`active`) so large desktop folders never thrash at rest.
+fn apply_icon_preserving(
+    icons: &mut HashMap<String, Option<Rc<Bitmap>>>,
+    retries: &mut smooth_core::icons::Retries,
+    key: String,
+    picture: Option<Rc<Bitmap>>,
+    now: Instant,
+    active: impl FnOnce() -> HashSet<String>,
+) -> bool {
     match picture {
         Some(bmp) => {
-            // Whatever is still in use will be asked for again.
             if icons.len() > 500 {
-                icons.retain(|k, _| k.starts_with("tray:"));
-                retries.clear();
+                let keep = active();
+                let cap = 500usize.max(keep.len().saturating_add(128));
+                if icons.len() > cap {
+                    icons.retain(|k, v| k.starts_with("tray:") || v.is_none() || keep.contains(k));
+                    retries.retain(|k| icons.contains_key(k));
+                }
             }
             retries.forget(&key);
             icons.insert(key, Some(bmp));
@@ -4718,6 +4864,37 @@ mod tests {
         assert_eq!(retries.next_due(), None);
         assert!(due_icon_reloads(&icons, &mut retries, at(1000)).is_empty());
         assert!(matches!(icons.get("face:toast.png"), Some(None)));
+    }
+
+    #[test]
+    fn icon_cache_eviction_preserves_active_desktop_and_in_flight_entries() {
+        let mut icons: HashMap<String, Option<Rc<Bitmap>>> = HashMap::new();
+        let mut retries = smooth_core::icons::Retries::default();
+        let t0 = Instant::now();
+        let bmp = Bitmap::new(1, 1, vec![1, 2, 3, 255]);
+
+        // Populate 520 active keys, 1 in-flight key, 1 tray key, and 200 stale keys.
+        let mut active = HashSet::new();
+        for i in 0..520 {
+            let k = format!("active:{i}");
+            active.insert(k.clone());
+            icons.insert(k, Some(bmp.clone()));
+        }
+        icons.insert("inflight:1".into(), None);
+        icons.insert("tray:0".into(), Some(bmp.clone()));
+        for i in 0..200 {
+            icons.insert(format!("stale:{i}"), Some(bmp.clone()));
+        }
+
+        // Above `500.max(520 + 128) = 648`, eviction drops only stale entries and preserves active/in-flight/tray.
+        assert!(apply_icon_preserving(&mut icons, &mut retries, "new:1".into(), Some(bmp.clone()), t0, || active.clone()));
+        assert!(icons.contains_key("tray:0"));
+        assert!(matches!(icons.get("inflight:1"), Some(None)));
+        assert!(icons.contains_key("new:1"));
+        assert!(!icons.contains_key("stale:0"), "stale entries should be evicted");
+        for i in 0..520 {
+            assert!(icons.contains_key(&format!("active:{i}")), "active key {i} must not be evicted");
+        }
     }
 
     #[test]
