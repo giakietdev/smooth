@@ -8,10 +8,13 @@ pub const DEFAULT_OPACITY: f32 = 0.34;
 pub const MIN_OPACITY: f32 = 0.10;
 pub const MAX_OPACITY: f32 = 0.85;
 pub const ALLOWED_ICONS: [&str; 7] = ["folder", "code", "study", "game", "tools", "media", "bolt"];
+pub const ALLOWED_BUDDIES: [&str; 5] = ["cat", "mochi", "frog", "fox", "ghost"];
 pub const COLOR_SWATCHES: [&str; 7] = ["#3b82f6", "#14b8a6", "#22c55e", "#f59e0b", "#f43f5e", "#8b5cf6", "#64748b"];
 pub const HEADER_H: f32 = 42.0;
 pub const MIN_W: f32 = 216.0;
 pub const MIN_H: f32 = 168.0;
+pub const FOLDER_W: f32 = 124.0;
+pub const FOLDER_H: f32 = 138.0;
 pub const TILE_W: f32 = 88.0;
 pub const TILE_H: f32 = 92.0;
 pub const DEFAULT_W: f32 = 312.0;
@@ -66,12 +69,31 @@ impl DesktopCfg {
             b.h = if b.h.is_finite() { b.h.max(MIN_H) } else { DEFAULT_H };
             b.icon = normalize_icon(&b.icon);
             b.color = normalize_color(&b.color);
+            b.buddy = normalize_buddy(&b.buddy);
             b.items.retain(|item| match item {
                 DesktopItem::App { id } => !id.trim().is_empty(),
                 DesktopItem::Path { path, .. } => !path.trim().is_empty(),
             });
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BoxMode {
+    #[default]
+    Fence,
+    Folder,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BoxVibe {
+    #[default]
+    Minimal,
+    Pastel,
+    Neon,
+    Doodle,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -90,12 +112,33 @@ pub struct DesktopBox {
     pub icon: String,
     /// Optional `#rrggbb` accent hex (`""` = system accent).
     pub color: String,
+    /// Display mode: full glass fence or compact phone-style 2x2 folder tile.
+    pub mode: BoxMode,
+    /// Per-box visual decoration preset.
+    pub vibe: BoxVibe,
+    /// Optional peeking mascot (`""` = off, one of `ALLOWED_BUDDIES`, or `"file:<normalized_path>"`).
+    pub buddy: String,
     pub items: Vec<DesktopItem>,
 }
 
 impl Default for DesktopBox {
     fn default() -> Self {
-        Self { id: 0, title: String::new(), monitor: String::new(), x: 40.0, y: 40.0, w: DEFAULT_W, h: DEFAULT_H, collapsed: false, icon: String::new(), color: String::new(), items: vec![] }
+        Self {
+            id: 0,
+            title: String::new(),
+            monitor: String::new(),
+            x: 40.0,
+            y: 40.0,
+            w: DEFAULT_W,
+            h: DEFAULT_H,
+            collapsed: false,
+            icon: String::new(),
+            color: String::new(),
+            mode: BoxMode::default(),
+            vibe: BoxVibe::default(),
+            buddy: String::new(),
+            items: vec![],
+        }
     }
 }
 
@@ -118,6 +161,24 @@ pub fn normalize_color(raw: &str) -> String {
     crate::color::Color::parse(s).map(|c| c.hex()).unwrap_or_default()
 }
 
+/// Normalize a box mascot key to `""`, a lowercase preset in `ALLOWED_BUDDIES`, or `"file:<normalized_path>"`.
+pub fn normalize_buddy(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    if s.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:")) {
+        let norm = normalize_path(&s[5..]);
+        return if norm.is_empty() { String::new() } else { format!("file:{norm}") };
+    }
+    let lower = s.to_ascii_lowercase();
+    if ALLOWED_BUDDIES.contains(&lower.as_str()) {
+        lower
+    } else {
+        String::new()
+    }
+}
+
 /// Update the normalized icon key on `box_id`. Returns `true` when the box existed and changed.
 pub fn set_box_icon(boxes: &mut [DesktopBox], box_id: u32, icon: &str) -> bool {
     let Some(b) = boxes.iter_mut().find(|b| b.id == box_id) else { return false };
@@ -137,6 +198,37 @@ pub fn set_box_color(boxes: &mut [DesktopBox], box_id: u32, color: &str) -> bool
         return false;
     }
     b.color = next;
+    true
+}
+
+/// Update the display mode on `box_id`. Returns `true` when the box existed and changed.
+pub fn set_box_mode(boxes: &mut [DesktopBox], box_id: u32, mode: BoxMode) -> bool {
+    let Some(b) = boxes.iter_mut().find(|b| b.id == box_id) else { return false };
+    if b.mode == mode {
+        return false;
+    }
+    b.mode = mode;
+    true
+}
+
+/// Update the visual vibe on `box_id`. Returns `true` when the box existed and changed.
+pub fn set_box_vibe(boxes: &mut [DesktopBox], box_id: u32, vibe: BoxVibe) -> bool {
+    let Some(b) = boxes.iter_mut().find(|b| b.id == box_id) else { return false };
+    if b.vibe == vibe {
+        return false;
+    }
+    b.vibe = vibe;
+    true
+}
+
+/// Update the normalized mascot key on `box_id`. Returns `true` when the box existed and changed.
+pub fn set_box_buddy(boxes: &mut [DesktopBox], box_id: u32, buddy: &str) -> bool {
+    let Some(b) = boxes.iter_mut().find(|b| b.id == box_id) else { return false };
+    let next = normalize_buddy(buddy);
+    if b.buddy == next {
+        return false;
+    }
+    b.buddy = next;
     true
 }
 
@@ -177,6 +269,40 @@ pub fn clamp_box(r: Rect, work: Rect, collapsed: bool) -> Rect {
     let x = if r.x.is_finite() { r.x } else { work.x }.clamp(work.x, max_x);
     let y = if r.y.is_finite() { r.y } else { work.y }.clamp(work.y, max_y);
     rect(x.round(), y.round(), w.round(), h.round())
+}
+
+/// Compact `FOLDER_W × FOLDER_H` tile bounds anchored at `(b.x, b.y)` and clamped strictly inside `work`.
+pub fn folder_rect(b: &DesktopBox, work: Rect) -> Rect {
+    let wx = if work.x.is_finite() { work.x } else { 0.0 };
+    let wy = if work.y.is_finite() { work.y } else { 0.0 };
+    let ww = if work.w.is_finite() { work.w.max(0.0) } else { FOLDER_W };
+    let wh = if work.h.is_finite() { work.h.max(0.0) } else { FOLDER_H };
+    let w = FOLDER_W.min(ww).round().min(ww);
+    let h = FOLDER_H.min(wh).round().min(wh);
+    let max_x = (wx + ww - w).max(wx);
+    let max_y = (wy + wh - h).max(wy);
+    let x = if b.x.is_finite() { b.x.round() } else { wx }.clamp(wx, max_x);
+    let y = if b.y.is_finite() { b.y.round() } else { wy }.clamp(wy, max_y);
+    rect(x, y, w, h)
+}
+
+/// Spring-unfolded folder bounds sized `(b.w.max(DEFAULT_W), b.h.max(DEFAULT_H))`,
+/// centered around `folder_rect(b, work)` and clamped 100% inside `work`.
+pub fn expanded_folder_rect(b: &DesktopBox, work: Rect) -> Rect {
+    let anchor = folder_rect(b, work);
+    let wx = if work.x.is_finite() { work.x } else { 0.0 };
+    let wy = if work.y.is_finite() { work.y } else { 0.0 };
+    let raw_w = if b.w.is_finite() { b.w.max(DEFAULT_W) } else { DEFAULT_W };
+    let raw_h = if b.h.is_finite() { b.h.max(DEFAULT_H) } else { DEFAULT_H };
+    let ww = if work.w.is_finite() { work.w.max(0.0) } else { raw_w };
+    let wh = if work.h.is_finite() { work.h.max(0.0) } else { raw_h };
+    let w = raw_w.min(ww).round().min(ww);
+    let h = raw_h.min(wh).round().min(wh);
+    let max_x = (wx + ww - w).max(wx);
+    let max_y = (wy + wh - h).max(wy);
+    let x = (anchor.cx() - w / 2.0).round().clamp(wx, max_x);
+    let y = (anchor.cy() - h / 2.0).round().clamp(wy, max_y);
+    rect(x, y, w, h)
 }
 
 /// Pick a non-overlapping staggered starting rectangle on `monitor` within `work`.
@@ -553,5 +679,132 @@ mod tests {
         assert_eq!(cfg.boxes[1].color, "#f43f5e");
         assert!(set_box_color(&mut cfg.boxes, 2, "invalid"), "invalid resets to default empty");
         assert_eq!(cfg.boxes[1].color, "");
+    }
+
+    #[test]
+    fn legacy_toml_without_mode_vibe_buddy_deserializes_with_defaults() {
+        let raw = r##"
+enabled = true
+[[boxes]]
+id = 5
+title = "Legacy"
+monitor = "mon-1"
+x = 64.0
+y = 80.0
+w = 320.0
+h = 260.0
+collapsed = false
+icon = "code"
+color = "#3b82f6"
+"##;
+        let cfg: DesktopCfg = toml::from_str(raw).unwrap();
+        assert_eq!(cfg.boxes.len(), 1);
+        let b = &cfg.boxes[0];
+        assert_eq!(b.mode, BoxMode::Fence);
+        assert_eq!(b.vibe, BoxVibe::Minimal);
+        assert_eq!(b.buddy, "");
+
+        let with_new = r#"
+[[boxes]]
+id = 6
+title = "GenZ"
+mode = "folder"
+vibe = "neon"
+buddy = "MOCHI"
+"#;
+        let mut parsed: DesktopCfg = toml::from_str(with_new).unwrap();
+        parsed.repair();
+        assert_eq!(parsed.boxes[0].mode, BoxMode::Folder);
+        assert_eq!(parsed.boxes[0].vibe, BoxVibe::Neon);
+        assert_eq!(parsed.boxes[0].buddy, "mochi");
+    }
+
+    #[test]
+    fn normalize_buddy_handles_presets_files_unicode_and_invalid() {
+        assert_eq!(normalize_buddy(""), "");
+        assert_eq!(normalize_buddy("   "), "");
+        for preset in ALLOWED_BUDDIES {
+            assert_eq!(normalize_buddy(&format!("  {}  ", preset.to_ascii_uppercase())), preset);
+        }
+        assert_eq!(normalize_buddy("unknown-pet"), "");
+        assert_eq!(normalize_buddy("mèo"), "");
+        assert_eq!(normalize_buddy(r#" FILE: "C:\Stickers\cat.png" "#), r"file:C:\Stickers\cat.png");
+        assert_eq!(normalize_buddy(r"file:D:\Art\dir\"), r"file:D:\Art\dir");
+        assert_eq!(normalize_buddy(r"file:C:\"), r"file:C:\");
+        assert_eq!(normalize_buddy("file:   "), "");
+        assert_eq!(normalize_buddy("FILE:\"\""), "");
+    }
+
+    #[test]
+    fn desktop_box_mode_vibe_and_buddy_setters_and_repair() {
+        let mut cfg = DesktopCfg {
+            boxes: vec![
+                DesktopBox { id: 1, buddy: " GHOST ".into(), ..Default::default() },
+                DesktopBox { id: 2, buddy: r#"file: "D:\img\pet.png" "#.into(), ..Default::default() },
+                DesktopBox { id: 3, buddy: "bogus".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        cfg.repair();
+        assert_eq!(cfg.boxes[0].buddy, "ghost");
+        assert_eq!(cfg.boxes[1].buddy, r"file:D:\img\pet.png");
+        assert_eq!(cfg.boxes[2].buddy, "");
+
+        assert!(set_box_mode(&mut cfg.boxes, 1, BoxMode::Folder));
+        assert!(!set_box_mode(&mut cfg.boxes, 1, BoxMode::Folder), "unchanged mode returns false");
+        assert!(!set_box_mode(&mut cfg.boxes, 99, BoxMode::Folder), "missing box returns false");
+        assert_eq!(cfg.boxes[0].mode, BoxMode::Folder);
+
+        assert!(set_box_vibe(&mut cfg.boxes, 1, BoxVibe::Doodle));
+        assert!(!set_box_vibe(&mut cfg.boxes, 1, BoxVibe::Doodle), "unchanged vibe returns false");
+        assert!(!set_box_vibe(&mut cfg.boxes, 99, BoxVibe::Neon), "missing box returns false");
+        assert_eq!(cfg.boxes[0].vibe, BoxVibe::Doodle);
+
+        assert!(set_box_buddy(&mut cfg.boxes, 3, "FOX"));
+        assert!(!set_box_buddy(&mut cfg.boxes, 3, "fox"), "normalized unchanged buddy returns false");
+        assert!(!set_box_buddy(&mut cfg.boxes, 99, "cat"), "missing box returns false");
+        assert_eq!(cfg.boxes[2].buddy, "fox");
+        assert!(set_box_buddy(&mut cfg.boxes, 3, "invalid"));
+        assert_eq!(cfg.boxes[2].buddy, "");
+    }
+
+    #[test]
+    fn folder_rect_and_expanded_folder_rect_clamp_all_corners_and_non_finite() {
+        let work = rect(0.0, 48.0, 1920.0, 1032.0);
+        let assert_within = |r: Rect, label: &str| {
+            assert!(r.x >= work.x, "{label}: x={} < {}", r.x, work.x);
+            assert!(r.y >= work.y, "{label}: y={} < {}", r.y, work.y);
+            assert!(r.right() <= work.right(), "{label}: right={} > {}", r.right(), work.right());
+            assert!(r.bottom() <= work.bottom(), "{label}: bottom={} > {}", r.bottom(), work.bottom());
+        };
+        let corners = [
+            ("top-left", -120.0, -40.0, 220.0, 180.0),
+            ("top-right", 1900.0, 10.0, 420.0, 320.0),
+            ("bottom-left", -20.0, 1100.0, 360.0, 300.0),
+            ("bottom-right", 1880.0, 1050.0, 500.0, 400.0),
+            ("center", 900.0, 500.0, 250.0, 200.0),
+            ("nan-inf", f32::NAN, f32::INFINITY, f32::NAN, f32::NEG_INFINITY),
+        ];
+        for (name, x, y, w, h) in corners {
+            let b = DesktopBox { id: 1, x, y, w, h, mode: BoxMode::Folder, ..Default::default() };
+            let f = folder_rect(&b, work);
+            assert_eq!((f.w, f.h), (FOLDER_W, FOLDER_H), "{name} folder size");
+            assert_within(f, name);
+
+            let e = expanded_folder_rect(&b, work);
+            let exp_w = if w.is_finite() { w.max(DEFAULT_W) } else { DEFAULT_W };
+            let exp_h = if h.is_finite() { h.max(DEFAULT_H) } else { DEFAULT_H };
+            assert_eq!((e.w, e.h), (exp_w, exp_h), "{name} expanded size");
+            assert_within(e, name);
+            assert!(e.x <= f.x && e.right() >= f.right() && e.y <= f.y && e.bottom() >= f.bottom(), "{name}: expanded {e:?} must enclose folder {f:?}");
+        }
+
+        // Tiny work area still clamps without overflowing.
+        let tiny = rect(10.0, 20.0, 100.0, 110.0);
+        let b = DesktopBox { id: 2, x: 500.0, y: 500.0, w: 400.0, h: 400.0, ..Default::default() };
+        let f = folder_rect(&b, tiny);
+        let e = expanded_folder_rect(&b, tiny);
+        assert_eq!(f, tiny);
+        assert_eq!(e, tiny);
     }
 }
