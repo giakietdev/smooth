@@ -46,9 +46,16 @@ pub fn hint(h: Option<Hint>) {
     HINT.set(h);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Policy {
+    All,
+    DesktopFiles,
+}
+
 #[implement(IDropTarget)]
 struct Target {
     win: isize,
+    policy: Policy,
     load: Cell<Load>,
     /// Draws the dragged picture under the pointer, as Explorer does.
     helper: Option<IDropTargetHelper>,
@@ -205,13 +212,25 @@ fn describe(d: &IDataObject, h: Option<&Hint>) {
     }
 }
 
+/// Choose an OLE drop effect permitted by `allowed` that matches `policy` and `load`.
+fn resolve_effect(policy: Policy, load: Load, allowed: DROPEFFECT) -> DROPEFFECT {
+    let accepted = match policy {
+        Policy::All => load != Load::Other,
+        Policy::DesktopFiles => matches!(load, Load::Files | Load::Programs),
+    };
+    if !accepted {
+        return DROPEFFECT_NONE;
+    }
+    let order = match policy {
+        Policy::DesktopFiles => [DROPEFFECT_LINK, DROPEFFECT_COPY, DROPEFFECT_MOVE],
+        Policy::All => [DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE],
+    };
+    order.into_iter().find(|eff| (allowed.0 & eff.0) != 0).unwrap_or(DROPEFFECT_NONE)
+}
+
 impl Target {
-    fn effect(&self) -> DROPEFFECT {
-        if self.load.get() == Load::Other {
-            DROPEFFECT_NONE
-        } else {
-            DROPEFFECT_COPY
-        }
+    fn effect(&self, allowed: DROPEFFECT) -> DROPEFFECT {
+        resolve_effect(self.policy, self.load.get(), allowed)
     }
     fn say(&self, h: Option<Hint>) {
         if *self.said.borrow() == h {
@@ -233,9 +252,10 @@ impl IDropTarget_Impl for Target_Impl {
         self.said.take();
         hint(None);
         unsafe {
-            *out = self.effect();
+            let eff = self.effect(*out);
+            *out = eff;
             if let (Some(h), Some(d)) = (&self.helper, d.as_ref()) {
-                let _ = h.DragEnter(hwnd(self.win), d, &POINT { x: pt.x, y: pt.y }, self.effect());
+                let _ = h.DragEnter(hwnd(self.win), d, &POINT { x: pt.x, y: pt.y }, eff);
             }
         }
         self.over(pt);
@@ -244,9 +264,10 @@ impl IDropTarget_Impl for Target_Impl {
     fn DragOver(&self, _: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
         self.say(HINT.with_borrow(|h| h.clone()));
         unsafe {
-            *out = self.effect();
+            let eff = self.effect(*out);
+            *out = eff;
             if let Some(h) = &self.helper {
-                let _ = h.DragOver(&POINT { x: pt.x, y: pt.y }, self.effect());
+                let _ = h.DragOver(&POINT { x: pt.x, y: pt.y }, eff);
             }
         }
         self.over(pt);
@@ -265,32 +286,47 @@ impl IDropTarget_Impl for Target_Impl {
         Ok(())
     }
     fn Drop(&self, d: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
-        unsafe { *out = self.effect() };
+        let eff = unsafe {
+            let eff = self.effect(*out);
+            *out = eff;
+            eff
+        };
         self.say(None);
         self.data.take();
         if let Some(d) = d.as_ref() {
             if let Some(h) = &self.helper {
                 unsafe {
-                    let _ = h.Drop(d, &POINT { x: pt.x, y: pt.y }, self.effect());
+                    let _ = h.Drop(d, &POINT { x: pt.x, y: pt.y }, eff);
                 }
             }
-            let f = files(d);
-            let p = if self.load.get() == Load::Pictures { pictures(d) } else { vec![] };
-            // The address of a picture is all there is if it cannot be read.
-            let t = if f.is_empty() { text(d) } else { None };
-            push(Ev::Drop(self.win, self.load.get(), (pt.x, pt.y), f, p, t));
+            if eff != DROPEFFECT_NONE {
+                let f = files(d);
+                let p = if self.load.get() == Load::Pictures { pictures(d) } else { vec![] };
+                // The address of a picture is all there is if it cannot be read.
+                let t = if f.is_empty() { text(d) } else { None };
+                push(Ev::Drop(self.win, self.load.get(), (pt.x, pt.y), f, p, t));
+            }
         }
         Ok(())
     }
 }
 
-/// Let things be dropped on a window.
-pub fn accept(win: isize) {
+fn accept_with(win: isize, policy: Policy) {
     unsafe {
         let helper = CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok();
-        let t: IDropTarget = Target { win, load: Cell::new(Load::Other), helper, data: Default::default(), said: Default::default() }.into();
+        let t: IDropTarget = Target { win, policy, load: Cell::new(Load::Other), helper, data: Default::default(), said: Default::default() }.into();
         let _ = RegisterDragDrop(hwnd(win), &t);
     }
+}
+
+/// Let things be dropped on a bar/overlay window.
+pub fn accept(win: isize) {
+    accept_with(win, Policy::All);
+}
+
+/// Let only files/programs be dropped on a desktop-box window (`DROPEFFECT_NONE` for text/virtual images).
+pub fn accept_desktop(win: isize) {
+    accept_with(win, Policy::DesktopFiles);
 }
 pub fn refuse(win: isize) {
     unsafe {
@@ -305,12 +341,29 @@ mod tests {
     #[test]
     fn the_words_by_the_pointer_change_while_something_is_held() {
         let d: IDataObject = unsafe { SHCreateDataObject(None, None, None) }.unwrap();
-        let t = Target { win: 0, load: Cell::new(Load::Files), helper: None, data: RefCell::new(Some(d)), said: Default::default() };
+        let t = Target { win: 0, policy: Policy::All, load: Cell::new(Load::Files), helper: None, data: RefCell::new(Some(d)), said: Default::default() };
         let hint = |does, text: &str| Some(Hint { does, text: text.into() });
         for h in [hint(Does::Copy, "Open with Notepad"), hint(Does::Link, "Pin 100%"), hint(Does::Link, "Pin 100%"), None] {
             t.say(h.clone());
             assert_eq!(*t.said.borrow(), h);
         }
+    }
+
+    #[test]
+    fn drop_policy_rejects_unsupported_desktop_payloads_and_respects_allowed_effects() {
+        let all_eff = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0);
+        // Desktop policy rejects Text, Pictures, and Other even when source permits COPY/LINK.
+        assert_eq!(resolve_effect(Policy::DesktopFiles, Load::Text, all_eff), DROPEFFECT_NONE);
+        assert_eq!(resolve_effect(Policy::DesktopFiles, Load::Pictures, all_eff), DROPEFFECT_NONE);
+        assert_eq!(resolve_effect(Policy::DesktopFiles, Load::Other, all_eff), DROPEFFECT_NONE);
+        // Desktop policy accepts Files and Programs using only permitted effects.
+        assert_eq!(resolve_effect(Policy::DesktopFiles, Load::Files, all_eff), DROPEFFECT_LINK);
+        assert_eq!(resolve_effect(Policy::DesktopFiles, Load::Programs, DROPEFFECT_COPY), DROPEFFECT_COPY);
+        assert_eq!(resolve_effect(Policy::DesktopFiles, Load::Files, DROPEFFECT_NONE), DROPEFFECT_NONE);
+        // Overlay policy accepts Text/Pictures/Files and masks against source allowed effects.
+        assert_eq!(resolve_effect(Policy::All, Load::Text, DROPEFFECT_COPY), DROPEFFECT_COPY);
+        assert_eq!(resolve_effect(Policy::All, Load::Text, DROPEFFECT_MOVE), DROPEFFECT_MOVE);
+        assert_eq!(resolve_effect(Policy::All, Load::Other, all_eff), DROPEFFECT_NONE);
     }
     unsafe fn put(d: &IDataObject, f: FORMATETC, bytes: &[u8]) {
         unsafe {

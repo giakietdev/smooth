@@ -457,13 +457,19 @@ impl Body {
         }
         let Some(k) = target else { return Ok(()) };
         let Some(tile) = self.tiles.get(k) else { return Ok(()) };
-        if tile.hop_until.get().is_some_and(|t| Instant::now() < t) {
-            *hov = Some((k.to_owned(), 0.0));
-            return Ok(());
+        let now = Instant::now();
+        let mut hop_expired = false;
+        if let Some(until) = tile.hop_until.get() {
+            if now < until {
+                *hov = Some((k.to_owned(), 0.0));
+                return Ok(());
+            }
+            tile.hop_until.set(None);
+            hop_expired = true;
         }
         let v: Visual = tile.layer.visual.cast()?;
         let tilt = (tilt_norm_x.clamp(-1.0, 1.0) * 6.0).clamp(-6.0, 6.0);
-        if !same {
+        if !same || hop_expired {
             let bounce = cx.motion.bounce();
             scale(&v, None, 1.15, bounce, Duration::ZERO)?;
             go(&v, h!("Offset.Y"), None, -4.5 * cx.scale, bounce, Duration::ZERO)?;

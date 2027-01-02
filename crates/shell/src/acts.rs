@@ -328,7 +328,10 @@ impl App {
                     self.st.mem_trimming = true;
                     self.st.mem_trimmed = None;
                     self.dirty |= topic::MEMORY;
-                    jobs::trim_memory(&self.link);
+                    if !jobs::trim_memory(&self.link) {
+                        self.st.mem_trimming = false;
+                        self.say(tr("That did not work"), "");
+                    }
                 }
             }
             Act::TrimProgram(p) => {
@@ -336,7 +339,10 @@ impl App {
                     self.st.mem_trimming = true;
                     self.st.mem_trimmed = None;
                     self.dirty |= topic::MEMORY;
-                    jobs::trim_program(&self.link, p);
+                    if !jobs::trim_program(&self.link, p) {
+                        self.st.mem_trimming = false;
+                        self.say(tr("That did not work"), "");
+                    }
                 }
             }
             Act::Window(h) => self.pick_window(h),
@@ -841,7 +847,13 @@ impl App {
             Act::DesktopCreate => {
                 let monitor = if at.monitor != 0 { at.monitor } else { self.here() };
                 let mon_key = self.st.display_key(monitor).or_else(|| self.st.displays.first().map(|d| d.key.as_str())).unwrap_or("").to_owned();
-                let work = self.desks.iter().find(|d| d.m.id == monitor || d.key == mon_key).map_or_else(|| rect(0.0, 0.0, 1280.0, 720.0), |d| d.work_rect(&self.st));
+                let work = self
+                    .desks
+                    .iter()
+                    .find(|d| d.m.id == monitor || d.key == mon_key)
+                    .map(|d| d.work_rect(&self.st))
+                    .or_else(|| self.screens.iter().find(|s| s.m.id == monitor).map(|s| rect(0.0, 0.0, s.ctx.w, (s.ctx.h - crate::layout::strip(&self.st)).max(smooth_core::desktop::HEADER_H))))
+                    .unwrap_or_else(|| rect(0.0, 0.0, 1280.0, 720.0));
                 let id = self.st.cfg.desktop.next_id();
                 let r = smooth_core::desktop::cascade_rect(&self.st.cfg.desktop.boxes, &mon_key, work);
                 let title = format!("{} {}", crate::views::desktop::desk_text("Box", "Khung"), self.st.cfg.desktop.boxes.len() + 1);
@@ -879,6 +891,9 @@ impl App {
                 }
                 if self.st.desk_hovered_box == Some(id) {
                     self.st.desk_hovered_box = None;
+                }
+                if self.pending_buddy_pick.is_some_and(|(_, bid)| bid == id) {
+                    self.pending_buddy_pick = None;
                 }
                 self.set(|c| {
                     c.desktop.boxes.retain(|b| b.id != id);
@@ -966,7 +981,10 @@ impl App {
             }
             Act::DesktopPickBuddy(id) => {
                 self.close(false);
-                jobs::choose_desk_buddy(&self.link, id);
+                self.desk_buddy_nonce = self.desk_buddy_nonce.wrapping_add(1).max(1);
+                let nonce = self.desk_buddy_nonce;
+                self.pending_buddy_pick = Some((nonce, id));
+                jobs::choose_desk_buddy(&self.link, nonce, id);
             }
             Act::DesktopToggleFolder(id) => {
                 let is_folder = self.st.cfg.desktop.boxes.iter().any(|b| b.id == id && b.mode == smooth_core::desktop::BoxMode::Folder);

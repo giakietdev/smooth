@@ -127,8 +127,8 @@ pub enum Msg {
     DesktopChanged,
     Wallpapers(Vec<String>),
     ChosenIcon(String, String),
-    /// User picked a custom PNG sticker for a desktop box.
-    ChosenDeskBuddy(u32, String, Option<Pixels>),
+    /// User picked a custom PNG sticker for a desktop box `(request_nonce, box_id, path, pixels)`.
+    ChosenDeskBuddy(u64, u32, String, Option<Pixels>),
     /// Background load finished for a saved `"file:<path>"` desktop buddy.
     LoadedDeskBuddy(String, Option<Pixels>),
     /// The drives that can be pulled out.
@@ -327,14 +327,14 @@ pub fn stats(link: &Link) -> Sender<Option<os::stats::Ask>> {
     tx
 }
 
-pub fn trim_memory(link: &Link) {
+pub fn trim_memory(link: &Link) -> bool {
     let link = link.clone();
-    thread("trim-mem", move || link.send(Msg::MemoryTrimmed(os::stats::trim_memory())));
+    os::util::try_thread("trim-mem", move || link.send(Msg::MemoryTrimmed(os::stats::trim_memory())))
 }
 
-pub fn trim_program(link: &Link, p: os::stats::Process) {
+pub fn trim_program(link: &Link, p: os::stats::Process) -> bool {
     let link = link.clone();
-    thread("trim-mem", move || link.send(Msg::MemoryTrimmed(os::stats::trim_program(&p))));
+    os::util::try_thread("trim-mem", move || link.send(Msg::MemoryTrimmed(os::stats::trim_program(&p))))
 }
 
 static APPS: AtomicU64 = AtomicU64::new(0);
@@ -838,23 +838,41 @@ pub fn wallpaper(link: &Link, screens: Vec<(isize, i32, i32, i32, i32)>, blur: b
     });
 }
 
+/// Balanced MTA COM guard for decoding via WIC after `pick::picture()` tears down its STA apartment.
+struct MtaGuard(bool);
+impl MtaGuard {
+    fn enter() -> Self {
+        let hr = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        Self(hr.is_ok())
+    }
+}
+impl Drop for MtaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
 /// Let the user choose a picture for an app.
 pub fn choose_icon(link: &Link, id: String) {
     let link = link.clone();
     thread("icon", move || {
         if let Some(p) = crate::pick::picture() {
+            let _com = MtaGuard::enter();
             link.send(os::image::load(&p, 16).map_or_else(|e| Msg::Kept(Err(e.message())), |_| Msg::ChosenIcon(id, p)));
         }
     });
 }
 
 /// Let the user pick a custom transparent PNG sticker for a Desktop Glass Folder.
-pub fn choose_desk_buddy(link: &Link, box_id: u32) {
+pub fn choose_desk_buddy(link: &Link, nonce: u64, box_id: u32) {
     let link = link.clone();
     thread("desk-buddy", move || {
         if let Some(p) = crate::pick::picture() {
+            let _com = MtaGuard::enter();
             let pixels = os::image::load(&p, 256).ok();
-            link.send(Msg::ChosenDeskBuddy(box_id, p, pixels));
+            link.send(Msg::ChosenDeskBuddy(nonce, box_id, p, pixels));
         }
     });
 }

@@ -55,6 +55,8 @@ pub enum Ev {
     Release(isize, Button, i32, i32),
     /// The mouse was taken away in the middle of a drag.
     Lost,
+    /// A registered system hotkey fired on the host window.
+    Hotkey(i32),
     /// A global mouse button press observed while an expanded desktop folder is open (`x, y` screen pixels).
     OutsideClick(i32, i32),
     Wheel(isize, Wheel, i32, i32),
@@ -175,6 +177,9 @@ thread_local! {
     /// Tells us about the keyboard on the screen while we want it there.
     static PANE: RefCell<Option<(IFrameworkInputPane, u32)>> = const { RefCell::new(None) };
 }
+
+/// Registered Win32 hotkey ID for `Win+Shift+D` when desktop boxes run without a global keyboard hook.
+pub const DESK_HOTKEY_ID: i32 = 1;
 
 pub const WAKE: u32 = WM_APP + 1;
 /// Callback of the reserved strips.
@@ -307,7 +312,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 return DefWindowProcW(h, m, w, l);
             }
             // Answered here, a finger does not come back as a mouse that stays where it was lifted.
-            WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP if finger(w) => {
+            // Desktop windows let DefWindowProcW promote touch into mouse events because `touch()` targets overlays only.
+            WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP if finger(w) && !is_desktop(h) => {
                 let flags = (w.0 >> 16) as u32;
                 // Any other finger only rests there.
                 if flags & POINTER_MESSAGE_FLAG_PRIMARY != 0 {
@@ -321,8 +327,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     push(Ev::Touch(me, what, x, y));
                 }
             }
-            WM_POINTERCAPTURECHANGED if finger(w) => push(Ev::Touch(me, Touch::Lost, 0, 0)),
+            WM_POINTERCAPTURECHANGED if finger(w) && !is_desktop(h) => push(Ev::Touch(me, Touch::Lost, 0, 0)),
             WM_POINTERACTIVATE => return LRESULT(PA_NOACTIVATE as isize),
+            WM_HOTKEY => push(Ev::Hotkey(w.0 as i32)),
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 // Keys consumed by an input method arrive as VK_PROCESSKEY; do not fire shell shortcuts for them.
                 if w.0 as u16 != VK_PROCESSKEY.0 {
@@ -427,6 +434,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             REHOOK => {
                 let _ = DeregisterShellHookWindow(h);
                 let _ = RegisterShellHookWindow(h);
+            }
+            WM_NCDESTROY => {
+                let _ = RemovePropW(h, DESK_PROP);
+                let _ = RemovePropW(h, w!("NonRudeHWND"));
+                return DefWindowProcW(h, m, w, l);
             }
             _ if m == shell && shell != 0 => push(Ev::Shell(w.0 as u32, l.0)),
             _ if m == explorer && explorer != 0 => push(Ev::Explorer),
@@ -642,7 +654,11 @@ pub fn desktop_pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
         let input = CreateWindowExW(common, DESK_CLASS, &HSTRING::from(smooth_core::APP), WS_POPUP, x, y, 1, 1, None, None, Some(hi.into()), None).inspect_err(|_| destroy(id(show)))?;
         set_window_rgn(input, CreateRectRgn(0, 0, 0, 0));
         for h in [show, input] {
-            let _ = SetPropW(h, DESK_PROP, Some(HANDLE(1 as _)));
+            if let Err(e) = SetPropW(h, DESK_PROP, Some(HANDLE(1 as _))) {
+                destroy(id(input));
+                destroy(id(show));
+                return Err(e);
+            }
             let _ = SetPropW(h, w!("NonRudeHWND"), Some(HANDLE(1 as _)));
             let on = BOOL(1);
             use windows::Win32::Graphics::Dwm::*;
@@ -650,6 +666,21 @@ pub fn desktop_pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
             let _ = DwmSetWindowAttribute(h, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
         }
         Ok((id(show), id(input)))
+    }
+}
+
+/// Register or unregister `Win+Shift+D` as a native Win32 hotkey on `host` (zero global hooks at rest).
+pub fn set_desk_hotkey(host: isize, on: bool) -> bool {
+    if host == 0 {
+        return false;
+    }
+    unsafe {
+        if on {
+            RegisterHotKey(Some(hwnd(host)), DESK_HOTKEY_ID, MOD_WIN | MOD_SHIFT | MOD_NOREPEAT, b'D' as u32).is_ok()
+        } else {
+            let _ = UnregisterHotKey(Some(hwnd(host)), DESK_HOTKEY_ID);
+            false
+        }
     }
 }
 fn is_topmost_hwnd(w: HWND) -> bool {

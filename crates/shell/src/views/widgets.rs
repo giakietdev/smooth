@@ -249,16 +249,18 @@ fn memory_card(ui: &mut Ui, a: &mut Rect, v: f32) {
     let btn_w = (ui.p.measure(btn_label, 13.0, 600) + if btn_glyph.is_some() { 38.0 } else { 20.0 }).clamp(82.0, 112.0);
     let btn_r = q.cut_right(btn_w).center(btn_w, 32.0);
     let spot = ui.button(btn_r, btn_glyph, btn_label, btn_kind, btn_act);
-    spot.tip = Some(super::desktop::desk_text("Trim idle app memory (keeps all apps open)", "Thu gọn bộ nhớ nhàn rỗi — không đóng ứng dụng").into());
+    spot.tip = Some(super::desktop::desk_text("Trim background app working sets (keeps apps open)", "Thu gọn bộ nhớ ứng dụng nền — không đóng ứng dụng").into());
     q.cut_right(8.0);
 
     ui.text(&percent(v), rect(q.x, q.cy() - 25.0, q.w, 32.0), 26.0, 600, c.text);
     let (sub, col, wt) = if st.mem_trimming {
         (super::desktop::desk_text("Trimming...", "Đang thu gọn...").to_string(), c.dim, 400)
-    } else if let Some((freed, until)) = st.mem_trimmed.filter(|(_, u)| *u > std::time::Instant::now()) {
+    } else if let Some((res, until)) = st.mem_trimmed.filter(|(_, u)| *u > std::time::Instant::now()) {
         let _ = until;
-        if freed >= 1 << 20 {
-            (format!("{} {}", super::desktop::desk_text("Freed", "Gọn"), bytes(freed)), c.good, 600)
+        if res.trimmed == 0 {
+            (super::desktop::desk_text("Nothing to trim", "Không có tiến trình để gọn").to_string(), c.dim, 400)
+        } else if let Some(freed) = res.freed.filter(|&f| f >= 1 << 20) {
+            (format!("{} {}", super::desktop::desk_text("Available +", "Khả dụng +"), bytes(freed)), c.good, 600)
         } else {
             (super::desktop::desk_text("Already tidy", "Đã gọn sẵn").to_string(), c.dim, 400)
         }

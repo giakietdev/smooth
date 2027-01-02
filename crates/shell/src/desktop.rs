@@ -81,6 +81,16 @@ pub struct DeskLayer {
     shown: bool,
 }
 
+fn drop_slot_in_body(lx: f32, ly: f32, rect_w: f32, scroll: f32, count: usize, rtl: bool) -> usize {
+    let body_w = (rect_w - 2.0 * BODY_PAD).max(1.0);
+    let cols = grid_cols(body_w);
+    let cell_w = body_w / cols as f32;
+    let rel_x_raw = if rtl { (rect_w - BODY_PAD - lx).max(0.0) } else { (lx - BODY_PAD).max(0.0) };
+    let rel_x = rel_x_raw * (TILE_W / cell_w);
+    let rel_y = (ly - HEADER_H - BODY_PAD).max(0.0) + scroll;
+    slot_at(rel_x, rel_y, cols, count)
+}
+
 impl DeskLayer {
     pub fn new(gfx: &Rc<Gfx>, st: &State, m: &Monitor, key: String) -> Result<DeskLayer> {
         let (show, input) = win::desktop_pair(m.x, m.y, m.w, m.h)?;
@@ -550,12 +560,7 @@ impl DeskLayer {
             if compact_folder || (b.mode == BoxMode::Fence && b.collapsed) {
                 return Some((*id, Some(b.items.len())));
             }
-            let body_w = (s.rect.w - 2.0 * BODY_PAD).max(1.0);
-            let cols = grid_cols(body_w);
-            let cell_w = body_w / cols as f32;
-            let rel_x = (lx - BODY_PAD).max(0.0) * (TILE_W / cell_w);
-            let rel_y = (ly - HEADER_H - BODY_PAD).max(0.0) + s.page.body_scroll();
-            return Some((*id, Some(slot_at(rel_x, rel_y, cols, b.items.len()))));
+            return Some((*id, Some(drop_slot_in_body(lx, ly, s.rect.w, s.page.body_scroll(), b.items.len(), st.rtl))));
         }
         None
     }
@@ -648,5 +653,17 @@ mod tests {
         assert!(expanded.x <= 200.0 && expanded.right() >= 200.0 + FOLDER_W);
         folder.collapsed = false;
         assert_eq!(box_display_rect(&folder, work, Some(99)), rect(200.0, 200.0, FOLDER_W, FOLDER_H));
+    }
+
+    #[test]
+    fn drop_slot_in_body_mirrors_columns_in_rtl() {
+        let w = 312.0; // body_w = 288 -> 3 cols of 96 DIP
+        let y = HEADER_H + BODY_PAD + 10.0;
+        // Near physical left edge -> col 0 in LTR, col 2 in RTL.
+        assert_eq!(drop_slot_in_body(BODY_PAD + 10.0, y, w, 0.0, 6, false), 0);
+        assert_eq!(drop_slot_in_body(BODY_PAD + 10.0, y, w, 0.0, 6, true), 2);
+        // Near physical right edge -> col 2 in LTR, col 0 in RTL.
+        assert_eq!(drop_slot_in_body(w - BODY_PAD - 10.0, y, w, 0.0, 6, false), 2);
+        assert_eq!(drop_slot_in_body(w - BODY_PAD - 10.0, y, w, 0.0, 6, true), 0);
     }
 }

@@ -763,8 +763,8 @@ pub struct State {
     pub top: Vec<os::stats::Process>,
     /// True while a one-shot working-set memory trim is running in the background.
     pub mem_trimming: bool,
-    /// Last memory trim result `(freed_bytes, until)` shown briefly in the Memory card.
-    pub mem_trimmed: Option<(u64, Instant)>,
+    /// Last memory trim result `(result, until)` shown briefly in the Memory card.
+    pub mem_trimmed: Option<(os::stats::TrimResult, Instant)>,
 
     pub notes: Vec<os::notify::Note>,
     pub notes_denied: bool,

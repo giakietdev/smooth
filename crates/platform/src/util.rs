@@ -625,14 +625,19 @@ unsafe fn variables(mut p: *const u16) -> Vec<(String, String)> {
     out
 }
 
-pub fn thread(name: &str, f: impl FnOnce() + Send + 'static) {
+pub fn try_thread(name: &str, f: impl FnOnce() + Send + 'static) -> bool {
     let r = std::thread::Builder::new().name(name.into()).stack_size(512 * 1024).spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         f();
     });
-    if let Err(e) = r {
+    if let Err(e) = &r {
         eprintln!("cannot start a thread: {e}");
     }
+    r.is_ok()
+}
+
+pub fn thread(name: &str, f: impl FnOnce() + Send + 'static) {
+    let _ = try_thread(name, f);
 }
 
 /// Something that is mostly known at once, but can also take seconds. Another thread finds it out: who asks waits for it a

@@ -213,24 +213,31 @@ impl Sampler {
     }
 }
 
-/// Result of trimming idle working sets across user-accessible processes.
+/// Result of trimming working sets across accessible background processes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TrimResult {
-    /// Physical memory reclaimed (`before_used - after_used`), saturated at 0.
-    pub freed: u64,
+    /// Observed drop in system-wide used physical memory (`before - after`), `None` if memory
+    /// status could not be read or zero processes were trimmed.
+    pub freed: Option<u64>,
     /// Number of processes whose working set was trimmed.
     pub trimmed: usize,
 }
 
-fn mem_used_now() -> u64 {
+fn mem_used_now() -> Option<u64> {
     let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-    unsafe {
-        if GlobalMemoryStatusEx(&mut m).is_ok() {
-            m.ullTotalPhys.saturating_sub(m.ullAvailPhys)
-        } else {
-            0
-        }
+    unsafe { GlobalMemoryStatusEx(&mut m).ok().map(|()| m.ullTotalPhys.saturating_sub(m.ullAvailPhys)) }
+}
+
+fn foreground_pid() -> Option<u32> {
+    let h = crate::wins::foreground();
+    if h == 0 {
+        return None;
     }
+    let mut pid = 0u32;
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(crate::util::hwnd(h), Some(&mut pid));
+    }
+    (pid != 0).then_some(pid)
 }
 
 fn query_processes(answer: &mut Vec<u64>) -> Vec<Entry> {
@@ -251,17 +258,20 @@ fn query_processes(answer: &mut Vec<u64>) -> Vec<Entry> {
     vec![]
 }
 
-fn is_trimmable_pid(pid: u32, own_pid: u32, is_shell: bool) -> bool {
-    pid > 4 && pid != own_pid && !is_shell
+fn is_trimmable_pid(pid: u32, own_pid: u32, foreground_pid: Option<u32>, is_shell: bool) -> bool {
+    pid > 4 && pid != own_pid && foreground_pid != Some(pid) && !is_shell
 }
 
-fn compute_trim_result(before_used: u64, after_used: u64, trimmed: usize) -> TrimResult {
-    TrimResult { freed: before_used.saturating_sub(after_used), trimmed }
+fn compute_trim_result(before_used: Option<u64>, after_used: Option<u64>, trimmed: usize) -> TrimResult {
+    if trimmed == 0 {
+        return TrimResult { freed: None, trimmed: 0 };
+    }
+    TrimResult { freed: before_used.zip(after_used).map(|(b, a)| b.saturating_sub(a)), trimmed }
 }
 
 /// Ask Windows to move idle pages of one user process out of its working set without closing it.
-fn trim_one(pid: u32, expected_start: Option<u64>) -> bool {
-    if !is_trimmable_pid(pid, std::process::id(), crate::wins::is_shell(pid)) {
+fn trim_one(pid: u32, expected_start: Option<u64>, skip_pid: Option<u32>) -> bool {
+    if !is_trimmable_pid(pid, std::process::id(), skip_pid, crate::wins::is_shell(pid)) {
         return false;
     }
     unsafe {
@@ -283,26 +293,28 @@ fn trim_one(pid: u32, expected_start: Option<u64>) -> bool {
     }
 }
 
-/// Trim idle working sets across all user-accessible processes (no UAC/admin required, never closes apps).
+/// Trim working sets across accessible background user processes (excludes foreground app, Smooth,
+/// Explorer shell, and critical/system processes; never requires admin or closes apps).
 pub fn trim_memory() -> TrimResult {
     let before = mem_used_now();
+    let fg = foreground_pid();
     let mut buf = Vec::new();
     let mut trimmed = 0usize;
     for e in query_processes(&mut buf) {
-        if trim_one(e.id.pid, Some(e.id.started)) {
+        if trim_one(e.id.pid, Some(e.id.started), fg) {
             trimmed += 1;
         }
     }
     compute_trim_result(before, mem_used_now(), trimmed)
 }
 
-/// Trim idle working sets of one program and its helper processes without closing it.
+/// Trim working sets of one explicitly selected program and its helper processes without closing it.
 pub fn trim_program(p: &Process) -> TrimResult {
     if !may_end(p) {
         return TrimResult::default();
     }
     let before = mem_used_now();
-    let trimmed = p.all.iter().filter(|i| trim_one(i.pid, Some(i.started))).count();
+    let trimmed = p.all.iter().filter(|i| trim_one(i.pid, Some(i.started), None)).count();
     compute_trim_result(before, mem_used_now(), trimmed)
 }
 
@@ -523,22 +535,27 @@ mod tests {
     #[test]
     fn trim_memory_guards_and_trims_child_without_closing_it() {
         use std::os::windows::io::AsRawHandle;
-        assert!(!is_trimmable_pid(0, 1000, false));
-        assert!(!is_trimmable_pid(4, 1000, false));
-        assert!(!is_trimmable_pid(1000, 1000, false));
-        assert!(!is_trimmable_pid(2000, 1000, true));
-        assert!(is_trimmable_pid(2000, 1000, false));
-        assert_eq!(compute_trim_result(10_000, 8_500, 12), TrimResult { freed: 1_500, trimmed: 12 });
-        assert_eq!(compute_trim_result(8_000, 9_000, 5), TrimResult { freed: 0, trimmed: 5 });
-        assert!(!trim_one(std::process::id(), None));
-        assert!(mem_used_now() > 0);
+        assert!(!is_trimmable_pid(0, 1000, None, false));
+        assert!(!is_trimmable_pid(4, 1000, None, false));
+        assert!(!is_trimmable_pid(1000, 1000, None, false));
+        assert!(!is_trimmable_pid(2000, 1000, Some(2000), false), "foreground process must be excluded from global trim");
+        assert!(!is_trimmable_pid(2000, 1000, None, true));
+        assert!(is_trimmable_pid(2000, 1000, Some(3000), false));
+        assert_eq!(compute_trim_result(Some(10_000), Some(8_500), 12), TrimResult { freed: Some(1_500), trimmed: 12 });
+        assert_eq!(compute_trim_result(Some(8_000), Some(9_000), 5), TrimResult { freed: Some(0), trimmed: 5 });
+        assert_eq!(compute_trim_result(Some(12 << 30), None, 5), TrimResult { freed: None, trimmed: 5 }, "measurement failure must not fabricate freed memory");
+        assert_eq!(compute_trim_result(None, Some(8 << 30), 5), TrimResult { freed: None, trimmed: 5 });
+        assert_eq!(compute_trim_result(Some(12 << 30), Some(8 << 30), 0), TrimResult { freed: None, trimmed: 0 }, "zero trimmed processes must not claim system-wide drop");
+        assert!(!trim_one(std::process::id(), None, None));
+        assert!(mem_used_now().is_some_and(|used| used > 0));
 
         let mut child = std::process::Command::new(crate::util::system("ping.exe")).args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
         let (mut a, mut b, mut c, mut d) = Default::default();
         unsafe { GetProcessTimes(HANDLE(child.as_raw_handle()), &mut a, &mut b, &mut c, &mut d) }.unwrap();
         let started = ft(a);
-        assert!(!trim_one(child.id(), Some(started + 1)), "mismatched start time must not be trimmed");
-        assert!(trim_one(child.id(), Some(started)), "matching user child process should trim cleanly");
+        assert!(!trim_one(child.id(), Some(started + 1), None), "mismatched start time must not be trimmed");
+        assert!(!trim_one(child.id(), Some(started), Some(child.id())), "skipped foreground pid must not be trimmed");
+        assert!(trim_one(child.id(), Some(started), None), "matching user child process should trim cleanly");
         assert!(child.try_wait().unwrap().is_none(), "trimming working set must keep the process alive");
         let _ = child.kill();
         let _ = child.wait();

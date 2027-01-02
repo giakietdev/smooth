@@ -177,6 +177,8 @@ pub enum Tick {
     /// The sliders for the place and the size of the bar are at rest.
     Settled,
     Display,
+    /// Bounded retry for desktop layers whose WinRT desktop target failed transiently.
+    DeskLayer,
     Trim,
     /// The second click of a double click on a tray icon did not come.
     TrayClick,
@@ -194,6 +196,9 @@ struct TrayMenu {
     input: isize,
     focus: MenuFocus,
 }
+
+/// Maximum bounded retries for failed desktop-layer creation without rebuilding the whole shell.
+const DESK_LAYER_RETRIES: u8 = 4;
 
 /// How often painting is tried again after it failed, with twice the time in between each time: a minute in all. After
 /// that it waits for something that has everything painted.
@@ -463,6 +468,11 @@ pub struct App {
     calendars_reminded_at: i64,
     /// Events already reminded as `(start, title)`, preventing duplicates on DST fallback or sync.
     reminded: HashSet<(i64, String)>,
+    /// Physical monitor topology last synchronized for `desks`, decoupled from failed `DeskLayer::new` attempts.
+    desk_monitors: Vec<util::Monitor>,
+    desk_retry: u8,
+    pub desk_buddy_nonce: u64,
+    pub pending_buddy_pick: Option<(u64, u32)>,
     watching_outside: bool,
     quit: bool,
 }
@@ -681,6 +691,10 @@ impl App {
             reminded_at: start_now,
             calendars_reminded_at: start_now,
             reminded: HashSet::new(),
+            desk_monitors: vec![],
+            desk_retry: 0,
+            desk_buddy_nonce: 0,
+            pending_buddy_pick: None,
             watching_outside: false,
             quit: false,
         };
@@ -1340,6 +1354,11 @@ impl App {
                 self.look_around();
             }
             Tick::Display => self.rebuild(),
+            Tick::DeskLayer => {
+                if self.sync_desktop_layers() {
+                    self.dirty |= topic::DESKTOP;
+                }
+            }
             // Not while Explorer still has a screen to go.
             Tick::Rooms if !taskbar::calm(Duration::from_millis(100)) => self.after(Tick::Rooms, 100),
             Tick::Rooms => self.rooms.follow(),
@@ -1419,6 +1438,8 @@ impl App {
                 }
             }
             Ev::Shell(code, h) => self.shell(code, h),
+            Ev::Hotkey(win::DESK_HOTKEY_ID) => self.act(Act::DesktopToggleHidden, self.keyboard()),
+            Ev::Hotkey(_) => {}
             Ev::OutsideClick(x, y) => self.outside_click(x, y),
             Ev::Clipboard => {
                 if self.st.cfg.feeds.clipboard {
@@ -2017,9 +2038,9 @@ impl App {
             }
             Msg::MemoryTrimmed(res) => {
                 st.mem_trimming = false;
-                st.mem_trimmed = Some((res.freed, Instant::now() + Duration::from_secs(5)));
+                st.mem_trimmed = Some((res, Instant::now() + Duration::from_secs(5)));
                 self.dirty |= topic::MEMORY;
-                self.after(Tick::MemoryTrim, 5_000);
+                self.later(Tick::MemoryTrim, 5_000);
                 self.later(Tick::Stats, 120);
             }
             Msg::Copied(c) => self.copied(c),
@@ -2241,7 +2262,11 @@ impl App {
                     c.bar.start_button = StartButton::Picture;
                 }
             }),
-            Msg::ChosenDeskBuddy(box_id, path, pixels) => {
+            Msg::ChosenDeskBuddy(nonce, box_id, path, pixels) => {
+                if self.pending_buddy_pick != Some((nonce, box_id)) {
+                    return;
+                }
+                self.pending_buddy_pick = None;
                 let Some(p) = pixels else {
                     self.say(views::desktop::desk_text("Mascot", "Nhân vật"), tr("That did not work"));
                     return;
@@ -2399,23 +2424,17 @@ impl App {
     fn build(&mut self) -> Result<()> {
         self.screens.clear();
         self.desks.clear();
+        self.desk_monitors.clear();
+        self.desk_retry = 0;
+        self.cancel(Tick::DeskLayer);
         // A game that changes the resolution brings us here while it has the screen.
         let full = wins::fullscreen(wins::foreground());
         for m in self.monitors() {
             let game = self.game && taken(full.as_slice(), m.id);
             self.screens.push(Overlay::new(&self.gfx, &self.st, &m, full == Some(m.id), game)?);
         }
-        for m in util::monitors() {
-            let key = self.st.display_key(m.id).unwrap_or(&m.name).to_owned();
-            if let Ok(layer) = crate::desktop::DeskLayer::new(&self.gfx, &self.st, &m, key) {
-                self.desks.push(layer);
-            }
-        }
         for s in &self.screens {
             crate::drop::accept(s.input);
-        }
-        for d in &self.desks {
-            crate::drop::accept(d.input);
         }
         self.st.monitor = self.screens.first().map_or(0, |s| s.m.id);
         self.st.main = self.st.monitor;
@@ -2428,12 +2447,62 @@ impl App {
             self.icon_retries.clear();
             self.cancel(Tick::Icons);
         }
+        self.sync_desktop_layers();
         self.restyle();
         self.sync_desktop_zorder();
         // Both take a while to answer, and the panel that shows them should open complete.
         let _ = self.to.light.send(power::Cmd::Refresh);
         let _ = self.to.power.send(power::Pick::Refresh);
         Ok(())
+    }
+
+    /// Create/reconcile desktop layers only when `cfg.desktop.enabled` is true, retrying failed
+    /// monitors independently with bounded backoff instead of rebuilding the whole shell.
+    fn sync_desktop_layers(&mut self) -> bool {
+        if !self.st.cfg.desktop.enabled {
+            let changed = !self.desks.is_empty();
+            self.desks.clear();
+            self.desk_monitors.clear();
+            self.desk_retry = 0;
+            self.cancel(Tick::DeskLayer);
+            return changed;
+        }
+        let all = util::monitors();
+        let before_len = self.desks.len();
+        self.desks.retain(|d| all.contains(&d.m));
+        let mut added = false;
+        let mut failed = false;
+        let desk_mode = self.desk_backdrop();
+        for m in &all {
+            if self.desks.iter().any(|d| d.m == *m) {
+                continue;
+            }
+            let key = self.st.display_key(m.id).unwrap_or(&m.name).to_owned();
+            match crate::desktop::DeskLayer::new(&self.gfx, &self.st, m, key) {
+                Ok(mut layer) => {
+                    crate::drop::accept_desktop(layer.input);
+                    let (desk_solid, wall) = desk_restyle_inputs(desk_mode, self.walls.get(&layer.m.id));
+                    let _ = layer.restyle(&self.st, self.motion, desk_solid, wall);
+                    self.desks.push(layer);
+                    added = true;
+                }
+                Err(_) => failed = true,
+            }
+        }
+        self.desk_monitors = all;
+        if failed {
+            if self.desk_retry < DESK_LAYER_RETRIES {
+                self.after(Tick::DeskLayer, 1000 << self.desk_retry);
+                self.desk_retry += 1;
+            }
+        } else {
+            self.desk_retry = 0;
+            self.cancel(Tick::DeskLayer);
+        }
+        if added {
+            self.sync_desktop_zorder();
+        }
+        added || self.desks.len() != before_len
     }
     /// Keep all visible desktop-layer windows directly above `desktop_host()` and below normal apps.
     pub fn sync_desktop_zorder(&self) {
@@ -2470,8 +2539,25 @@ impl App {
             let (dx, dy) = d.desktop_point(x, y);
             d.hit_zone(&self.st, dx, dy).is_some_and(|(id, _)| id == open_id)
         });
-        let on_overlay = self.screens.iter().any(|s| under == s.input || under == s.show);
-        if should_fold_on_outside_click(self.st.desk_open_folder, self.st.desk_active_popover, on_open_folder, on_overlay) {
+        let on_own_popover = self.st.desk_active_popover == Some(open_id)
+            && self.screens.iter().any(|s| {
+                if under != s.input && under != s.show {
+                    return false;
+                }
+                let (ox, oy) = s.desktop_point(x, y);
+                let Some((slot, _)) = s.hit(&self.st, ox, oy) else { return false };
+                s.surface(slot).is_some_and(|surf| {
+                    matches!(
+                        surf.what,
+                        What::Menu(Menu::DesktopBox(id) | Menu::DesktopItem(id, _))
+                            | What::DesktopPicker(id)
+                            | What::DesktopRename(id)
+                            | What::DesktopStyle(id)
+                            if id == open_id
+                    )
+                })
+            });
+        if should_fold_on_outside_click(self.st.desk_open_folder, self.st.desk_active_popover, on_open_folder, on_own_popover) {
             self.fold_desktop_folder();
         }
     }
@@ -2530,7 +2616,8 @@ impl App {
         let same = {
             let now = self.monitors();
             let all = util::monitors();
-            now.len() == self.screens.len() && now.iter().zip(&self.screens).all(|(a, b)| *a == b.m) && all.len() == self.desks.len() && all.iter().zip(&self.desks).all(|(a, b)| *a == b.m)
+            let desk_same = !self.st.cfg.desktop.enabled || self.desk_monitors == all;
+            now.len() == self.screens.len() && now.iter().zip(&self.screens).all(|(a, b)| *a == b.m) && desk_same
         };
         if same {
             if self.gfx.recover() {
@@ -2712,12 +2799,16 @@ impl App {
         keys::NOTES.store(on && self.st.cfg.home.notifications, Relaxed);
         let locks = self.st.cfg.pill.changes;
         keys::LOCKS.store(on && locks, Relaxed);
+        let hook_needed = win_only || alt_tab || on && (g.win_key || g.media_keys || clips || locks);
         let desk_boxes = on && self.st.cfg.desktop.enabled && self.st.cfg.desktop.toggle_key;
-        keys::DESK_BOXES.store(desk_boxes, Relaxed);
-        if win_only || alt_tab || desk_boxes || on && (g.win_key || g.media_keys || clips || locks) {
+        let (use_hook_for_desk, use_hotkey_for_desk) = desk_shortcut_mode(hook_needed, desk_boxes);
+        keys::DESK_BOXES.store(use_hook_for_desk, Relaxed);
+        if hook_needed {
+            win::set_desk_hotkey(self.host, false);
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();
+            win::set_desk_hotkey(self.host, use_hotkey_for_desk);
         }
     }
     /// Hide the taskbar, take the keys: whatever the settings say.
@@ -4135,6 +4226,9 @@ impl App {
                 let _ = d.restyle_opacity(&self.st);
             }
         }
+        if was.desktop.enabled != now.desktop.enabled {
+            self.sync_desktop_layers();
+        }
         if !was.desktop.enabled && now.desktop.enabled && self.desk_needs_wallpaper() {
             self.wallpaper();
         }
@@ -4151,6 +4245,11 @@ impl App {
                 if !now.desktop.boxes.iter().any(|b| b.id == hov_id) {
                     self.st.desk_hovered_box = None;
                 }
+            }
+        }
+        if let Some((_, bid)) = self.pending_buddy_pick {
+            if !now.desktop.boxes.iter().any(|b| b.id == bid) {
+                self.pending_buddy_pick = None;
             }
         }
         if was.desktop.boxes != now.desktop.boxes {
@@ -4246,9 +4345,10 @@ impl App {
         self.quit = true;
     }
     fn leave(&mut self) {
-        // Remove UI-thread mouse hooks before any blocking shutdown I/O (`save_now`) so Windows never times out a hook.
+        // Remove UI-thread mouse hooks and registered hotkeys before blocking shutdown I/O (`save_now`).
         win::watch_desk_drag(None);
         self.watching_outside = win::watch_outside_click(false);
+        win::set_desk_hotkey(self.host, false);
         win::capture(None);
         self.end_peek();
         wins::let_banner();
@@ -4611,13 +4711,25 @@ fn should_announce_language_pill(enabled: bool, was: &keyboard::Now, now: &keybo
     enabled && was.id != 0 && now.id != 0 && was.id != now.id && was.window == now.window && now.layout().is_some()
 }
 
+/// Choose how `Win+Shift+D` is watched: piggyback on `WH_KEYBOARD_LL` when another feature already
+/// requires the hook, otherwise use a native `RegisterHotKey` (zero global hooks at rest).
+fn desk_shortcut_mode(hook_needed: bool, desk_boxes: bool) -> (bool, bool) {
+    if !desk_boxes {
+        (false, false)
+    } else if hook_needed {
+        (true, false)
+    } else {
+        (false, true)
+    }
+}
+
 /// Whether a global mouse press outside an expanded 2×2 folder should fold it back to compact mode.
-fn should_fold_on_outside_click(open_folder: Option<u32>, active_popover: Option<u32>, on_open_folder: bool, on_overlay: bool) -> bool {
+fn should_fold_on_outside_click(open_folder: Option<u32>, active_popover: Option<u32>, on_open_folder: bool, on_own_popover: bool) -> bool {
     let Some(open_id) = open_folder else { return false };
     if on_open_folder {
         return false;
     }
-    if on_overlay && active_popover == Some(open_id) {
+    if on_own_popover && active_popover == Some(open_id) {
         return false;
     }
     true
@@ -4626,6 +4738,14 @@ fn should_fold_on_outside_click(open_folder: Option<u32>, active_popover: Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desk_shortcut_mode_avoids_keyboard_hook_when_desktop_is_only_consumer() {
+        assert_eq!(desk_shortcut_mode(false, false), (false, false));
+        assert_eq!(desk_shortcut_mode(true, false), (false, false));
+        assert_eq!(desk_shortcut_mode(false, true), (false, true), "desktop-only shortcut uses RegisterHotKey, zero WH_KEYBOARD_LL");
+        assert_eq!(desk_shortcut_mode(true, true), (true, false), "shares existing keyboard hook when already needed");
+    }
 
     #[test]
     fn outside_click_folds_open_folder_except_on_self_or_own_popover() {
