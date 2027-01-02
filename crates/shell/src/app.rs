@@ -15,7 +15,7 @@ use smooth_core::agents::{Agent, Maker, Phase};
 use smooth_core::blink::{Blinks, REST};
 use smooth_core::color::Color;
 use smooth_core::config::{
-    Agents, AppsAs, AppsOn, Backing, Config, Corner, DiskShows, Edge, Glass, GpuShows, Hide, Island, MotionSpeed, MotionStyle, Scrolling, Showing, Shows, StartButton, Symbol, TellOn, Theme, Tile,
+    Agents, AppsAs, AppsOn, Backing, Config, DiskShows, Edge, Glass, GpuShows, Hide, Island, MotionSpeed, MotionStyle, Scrolling, Showing, Shows, StartButton, Symbol, TellOn, Theme, Tile,
 };
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::{comma, pair, tr};
@@ -3133,7 +3133,7 @@ impl App {
                 away,
                 revealed: self.revealed == Some(id),
                 used: called || panel == Some(false) && !shot || panel.is_none() && menu,
-                middle: panel == Some(true) || cargo || s.card(&self.st).is_some() || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
+                middle: panel == Some(true) || cargo || s.shows_note(&self.st) || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
                 news: pointed || shot || self.news(id, full),
             });
             if s.side != side {
@@ -3157,7 +3157,7 @@ impl App {
         let song = st.music().is_some() && st.song_until.is_some_and(|t| t > now);
         let typing = st.keyboard_until.is_some_and(|t| t > now);
         let level = [st.volume_until, st.light.map(|l| l.1)].into_iter().flatten().any(|t| t > now);
-        let toast = st.cfg.alerts.card == Corner::Off && st.toast.as_ref().is_some_and(|t| t.until > now);
+        let toast = !st.note_card() && st.toast.as_ref().is_some_and(|t| t.until > now);
         let told = st.tells(monitor) && (code || toast);
         level || (!full || st.cfg.alerts.over_full) && told || !full && (shot || song || typing)
     }
@@ -4630,8 +4630,8 @@ fn apply_icon_preserving(
 fn toast_pointed(st: &State, hovered: Option<(isize, Slot)>, now: Instant) -> bool {
     let Some(t) = &st.toast else { return false };
     match hovered {
-        Some((monitor, Slot::Note)) => st.cfg.alerts.card != Corner::Off && st.tells(monitor),
-        Some((monitor, Slot::Bar(Island::Pill))) => st.cfg.alerts.card == Corner::Off && st.tells(monitor) && !st.shot.is_some_and(|s| s.until > now && s.until > t.until),
+        Some((monitor, Slot::Note)) => st.note_card() && st.tells(monitor),
+        Some((monitor, Slot::Bar(Island::Pill))) => !st.note_card() && st.tells(monitor) && !st.shot.is_some_and(|s| s.until > now && s.until > t.until),
         _ => false,
     }
 }
@@ -5114,18 +5114,24 @@ mod tests {
     #[test]
     fn pill_toast_stays_while_pill_is_pointed_at() {
         let now = Instant::now();
+        // Horizontal bar: notifications float on Slot::Note above the pill.
         let mut st = test_state_with_toast(now + Duration::from_secs(5));
-        // Hovering early does not shorten the remaining duration.
+        expire_toast(&mut st, Some((1, Slot::Note)), now);
+        assert_eq!(st.toast.as_ref().map(|t| t.until), Some(now + Duration::from_secs(5)));
+        let at_end = now + Duration::from_secs(5);
+        expire_toast(&mut st, Some((1, Slot::Note)), at_end);
+        assert_eq!(st.toast.as_ref().map(|t| t.until), Some(at_end + Duration::from_secs(1)));
+        let after = at_end + Duration::from_secs(1);
+        expire_toast(&mut st, Some((1, Slot::Bar(Island::Apps))), after);
+        assert!(st.toast.is_none());
+
+        // Upright bar with Corner::Off: notifications stay inside the pill.
+        let mut st = test_state_with_toast(now + Duration::from_secs(5));
+        st.cfg.bar.edge = smooth_core::config::Edge::Left;
         expire_toast(&mut st, Some((1, Slot::Bar(Island::Pill))), now);
         assert_eq!(st.toast.as_ref().map(|t| t.until), Some(now + Duration::from_secs(5)));
-
-        // At timeout, hovering the pill keeps the notification visible.
-        let at_end = now + Duration::from_secs(5);
         expire_toast(&mut st, Some((1, Slot::Bar(Island::Pill))), at_end);
         assert_eq!(st.toast.as_ref().map(|t| t.until), Some(at_end + Duration::from_secs(1)));
-
-        // Moving to another island or leaving lets it dismiss once time is up.
-        let after = at_end + Duration::from_secs(1);
         expire_toast(&mut st, Some((1, Slot::Bar(Island::Apps))), after);
         assert!(st.toast.is_none());
     }
@@ -5134,31 +5140,33 @@ mod tests {
     fn toast_hover_matches_screen_mode_and_shot_priority() {
         let now = Instant::now();
 
-        // Multi-monitor: only a screen showing the toast holds it open.
+        // Multi-monitor on horizontal bar: only the screen showing Slot::Note holds it open.
         let mut st = test_state_with_toast(now);
         st.told_on = Some(1);
-        expire_toast(&mut st, Some((1, Slot::Bar(Island::Pill))), now);
+        expire_toast(&mut st, Some((1, Slot::Note)), now);
         assert!(st.toast.is_some());
-        expire_toast(&mut st, Some((2, Slot::Bar(Island::Pill))), now + Duration::from_secs(1));
+        expire_toast(&mut st, Some((2, Slot::Note)), now + Duration::from_secs(1));
         assert!(st.toast.is_none());
 
         // Corner card mode: hovering the pill does not hold the card, hovering the card does.
         let mut st = test_state_with_toast(now);
-        st.cfg.alerts.card = Corner::TopRight;
+        st.cfg.alerts.card = smooth_core::config::Corner::TopRight;
         st.told_on = Some(1);
         expire_toast(&mut st, Some((1, Slot::Note)), now);
         assert!(st.toast.is_some());
         expire_toast(&mut st, Some((1, Slot::Bar(Island::Pill))), now + Duration::from_secs(1));
         assert!(st.toast.is_none());
 
-        // A newer screenshot covering the pill lets the hidden toast expire.
+        // Upright bar: a newer screenshot covering the pill lets the hidden toast expire.
         let mut st = test_state_with_toast(now);
+        st.cfg.bar.edge = smooth_core::config::Edge::Left;
         st.shot = Some(Shot { id: 1, until: now + Duration::from_secs(5), away: false });
         expire_toast(&mut st, Some((1, Slot::Bar(Island::Pill))), now);
         assert!(st.toast.is_none());
 
-        // An older screenshot behind the toast does not prevent holding the toast.
+        // Upright bar: an older screenshot behind the toast does not prevent holding the toast.
         let mut st = test_state_with_toast(now);
+        st.cfg.bar.edge = smooth_core::config::Edge::Left;
         st.shot = Some(Shot { id: 2, until: now, away: false });
         expire_toast(&mut st, Some((1, Slot::Bar(Island::Pill))), now);
         assert!(st.toast.is_some());

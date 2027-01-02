@@ -229,6 +229,18 @@ pub fn above(st: &State, ctx: Ctx, from: Rect, s: (f32, f32), gap: f32) -> Rect 
     let off = from.far().max(st.cfg.bar.distance + bar::PILL_H - 3.0) + gap;
     within(ctx, edge.place(screen, Seat { at: from.middle() - len / 2.0, len, off, deep }))
 }
+/// Where a notification card floats when `alerts.card == Corner::Off` on a horizontal bar:
+/// centred above (or below a top bar) the pill so incoming alerts never push neighbouring islands.
+pub fn note_above_pill(st: &State, ctx: Ctx, pill: Option<Rect>, size: (f32, f32), bar_shown: bool) -> Rect {
+    let gap = if st.cfg.bar.magnify { 14.0 } else { 10.0 };
+    if let Some(p) = pill.filter(|_| bar_shown) {
+        return above(st, ctx, p, size, gap);
+    }
+    let (edge, screen) = (st.cfg.bar.edge, (ctx.w, ctx.h));
+    let (len, deep) = edge.turn(size);
+    let off = if bar_shown { strip(st) + gap } else { st.cfg.bar.distance.max(MARGIN) };
+    within(ctx, edge.place(screen, Seat { at: alone(st, ctx, len), len, off, deep }))
+}
 /// A menu at a point: beside the pointer, where one reads on, or next to the bar, never off the screen.
 pub fn at(st: &State, ctx: Ctx, x: f32, y: f32, s: (f32, f32)) -> Rect {
     let (edge, screen) = (st.cfg.bar.edge, (ctx.w, ctx.h));
@@ -784,6 +796,54 @@ mod tests {
             let row = islands(&st, &sh, &mut ctx, None);
             assert!(row.iter().any(|(i, _)| *i == Island::Apps));
             assert!(ctx.apps > 4, "expected > 4 visible app icons on {w}x{h}, got {}", ctx.apps);
+        }
+    }
+    #[test]
+    fn horizontal_toast_floats_above_pill_without_shifting_apps() {
+        use std::time::{Duration, Instant};
+        let sh = shared();
+        for edge in [Edge::Bottom, Edge::Top] {
+            let (mut ctx, mut st) = screen(1920.0, 1080.0);
+            st.cfg.bar.edge = edge;
+            st.cfg.bar.order = vec![Island::Status, Island::Pill, Island::Apps];
+            st.tasks = (0..4).map(|i| smooth_core::tasks::Task { id: format!("app-{i}"), windows: vec![i as isize + 1], pinned: true }).collect();
+            let before = islands(&st, &sh, &mut ctx, None);
+            let apps_before = before.iter().find(|(i, _)| *i == Island::Apps).unwrap().1;
+
+            let note = smooth_platform::notify::Note {
+                id: 99,
+                app: "Chat".into(),
+                aumid: String::new(),
+                title: "A very long notification title that used to push the bar sideways".into(),
+                body: "Detailed body text".into(),
+                at: 0,
+                face: None,
+                click: None,
+                source: None,
+                tray: None,
+                asks: false,
+            };
+            st.toast = Some(crate::state::Toast { note, until: Instant::now() + Duration::from_secs(60), to: crate::state::To::Sender });
+            assert!(st.has_note(ctx.monitor));
+
+            let after = islands(&st, &sh, &mut ctx, None);
+            let apps_after = after.iter().find(|(i, _)| *i == Island::Apps).unwrap().1;
+            let pill_after = after.iter().find(|(i, _)| *i == Island::Pill).unwrap().1;
+            assert_eq!(apps_before, apps_after, "incoming toast must not shift Apps on {edge:?}");
+
+            let card = note_above_pill(&st, ctx, Some(pill_after), (360.0, 88.0), true);
+            assert!(on_screen(ctx, card), "{edge:?} card off-screen: {card:?}");
+            assert!(apart(card, pill_after), "{edge:?} card overlaps pill: {card:?} vs {pill_after:?}");
+            assert!(apart(card, apps_after), "{edge:?} card overlaps apps: {card:?} vs {apps_after:?}");
+            if edge == Edge::Bottom {
+                assert!(card.bottom() < pill_after.y, "bottom bar card should float above pill");
+            } else {
+                assert!(card.y > pill_after.bottom(), "top bar card should float below pill");
+            }
+
+            // Also works cleanly when bar/pill is hidden (auto-hide or AtRest::Nothing).
+            let hidden = note_above_pill(&st, ctx, None, (360.0, 88.0), false);
+            assert!(on_screen(ctx, hidden), "{edge:?} hidden-bar card off-screen: {hidden:?}");
         }
     }
 }

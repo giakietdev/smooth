@@ -1193,6 +1193,10 @@ pub fn shot_place(st: &State) -> Option<Rect> {
 /// How wide a key of the music is, and what is before the title.
 const KEY: f32 = 30.0;
 const COVER: f32 = 48.0;
+/// Steady text widths for horizontal media & agent pills (both sum to 272 DIP)
+/// so changing track or agent titles never pushes neighbouring islands under the pointer.
+const MEDIA_W: f32 = 168.0;
+const AGENT_W: f32 = 207.0;
 
 fn song(ui: &mut Ui, st: &State, t: &smooth_platform::media::Track, r: Rect) {
     let c = ui.c;
@@ -1306,8 +1310,7 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
                 _ if waits => plural(n, "agent waits for you", "agents wait for you"),
                 _ => plural(n, "agent at work", "agents at work"),
             };
-            let w = f.sh.measure(&title, 13.0, 600, None).0.ceil() + 2.0;
-            f.add(w.clamp(60.0, 230.0), |ui, r| {
+            f.add(AGENT_W, |ui, r| {
                 if n > 1 {
                     return ui.text(&title, r, 13.0, 600, if waits { c.warn } else { c.text });
                 }
@@ -1336,13 +1339,11 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
                 }
             });
             f.gap(10.0);
-            let w = f.sh.measure(&t.title, 13.0, 600, None).0.max(f.sh.measure(&t.artist, 11.5, 400, None).0).ceil() + 2.0;
-            let shown = w.clamp(60.0, 210.0);
             let Some(keys) = st.keys.filter(|k| k.monitor == ctx.monitor && st.cfg.pill.keys) else {
                 if lyric_room(st) {
                     f.add(LYRIC.min(ctx.w * 0.16), |ui, r| sung(ui, st, t, r));
                 } else {
-                    f.add(shown, |ui, r| song(ui, st, t, r));
+                    f.add(MEDIA_W, |ui, r| song(ui, st, t, r));
                 }
                 f.gap(14.0);
                 f.add(26.0, |ui, r| ui.out.wave = Some((r.center(26.0, 20.0), music_color(st))));
@@ -2054,5 +2055,56 @@ mod tests {
         assert_eq!(super::spaced("482913"), "482 913");
         assert_eq!(super::spaced("1234"), "1234");
         assert_eq!(super::spaced("AB-12-CD"), "AB-12-CD");
+    }
+    #[test]
+    fn media_and_agent_pills_keep_steady_width_across_title_lengths() {
+        use super::*;
+        use std::time::Instant;
+        let sh = smooth_compose::Gfx::fonts().unwrap();
+        let ctx = Ctx { apps: 0, monitor: 1, w: 1920.0, h: 1080.0 };
+        let mut st = State::new(Default::default(), plain());
+
+        let make_track = |title: &str, artist: &str| smooth_platform::media::Track {
+            app: "browser.exe".into(),
+            title: title.into(),
+            artist: artist.into(),
+            cover: None,
+            playing: true,
+            position: 10.0,
+            duration: 240.0,
+            at: Instant::now(),
+            can_next: true,
+            can_prev: true,
+            can_seek: true,
+            source: Some(1),
+            sources: 1,
+        };
+        st.track = Some(make_track("Milo", "A"));
+        let w_short = size(&st, &sh, ctx, Island::Pill).0;
+
+        st.track = Some(make_track("Phiên bản đặc biệt | Synth Club x Detroit x Jerk Drill (Official Audio)", "Milo & Friends"));
+        let w_long = size(&st, &sh, ctx, Island::Pill).0;
+
+        st.track = None;
+        st.agents =
+            Some(vec![smooth_core::agents::Agent { id: "1".into(), by: Maker::Copilot, title: "Short".into(), project: String::new(), run: String::new(), phase: Phase::Approval, within: vec![] }]);
+        assert_eq!(st.pill(ctx.monitor), Pill::Agents);
+        let w_agent_short = size(&st, &sh, ctx, Island::Pill).0;
+
+        st.agents = Some(vec![smooth_core::agents::Agent {
+            id: "1".into(),
+            by: Maker::Copilot,
+            title: "Refactoring the entire Win32 compositor layout pipeline for stability".into(),
+            project: String::new(),
+            run: String::new(),
+            phase: Phase::Question,
+            within: vec![],
+        }]);
+        assert_eq!(st.pill(ctx.monitor), Pill::Agents);
+        let w_agent_long = size(&st, &sh, ctx, Island::Pill).0;
+
+        assert_eq!(w_short, w_long, "media pill width must not shift when track title length changes");
+        assert_eq!(w_agent_short, w_agent_long, "agent pill width must not shift when task title changes");
+        assert_eq!(w_short, w_agent_short, "media and agent pills should share the same steady width");
     }
 }
