@@ -54,6 +54,34 @@ pub fn box_accent(st: &State, color: &str) -> Color {
     c
 }
 
+/// Resolve a box's hover plate and press bloom colors according to its accent, vibe, and theme.
+/// Keeps High Contrast themes strictly on system highlight colors.
+pub fn box_hover_colors(st: &State, id: u32) -> (Color, Color) {
+    if st.pal.edge.is_some() {
+        return (st.pal.accent, st.pal.accent.alpha(0.35));
+    }
+    let b = st.cfg.desktop.boxes.iter().find(|b| b.id == id);
+    let accent = b.map_or(st.pal.accent, |b| box_accent(st, &b.color));
+    let vibe = b.map_or(BoxVibe::Minimal, |b| b.vibe);
+    let dark = st.pal.dark;
+    let hover = match vibe {
+        BoxVibe::Minimal => accent.alpha(if dark { 0.22 } else { 0.16 }),
+        BoxVibe::Pastel => accent.mix(Color::WHITE, 0.32).alpha(if dark { 0.26 } else { 0.22 }),
+        BoxVibe::Neon => accent.alpha(if dark { 0.30 } else { 0.22 }),
+        BoxVibe::Doodle => accent.alpha(if dark { 0.24 } else { 0.18 }),
+    };
+    let bloom = accent.mix(Color::WHITE, if dark { 0.28 } else { 0.16 }).alpha(if dark { 0.52 } else { 0.42 });
+    (hover, bloom)
+}
+
+/// Stable sprite key for a desktop item so icons glide cleanly when reordered inside a box.
+pub fn item_sprite_key(box_id: u32, item: &DesktopItem, occurrence: usize) -> String {
+    match item {
+        DesktopItem::App { id } => format!("desk:{box_id}:app:{id}#{occurrence}"),
+        DesktopItem::Path { path, .. } => format!("desk:{box_id}:path:{path}#{occurrence}"),
+    }
+}
+
 pub fn picker_size(ctx: Ctx) -> (f32, f32) {
     (360.0_f32.min((ctx.w - 24.0).max(240.0)), 440.0_f32.min((ctx.h - 90.0).max(240.0)))
 }
@@ -338,34 +366,47 @@ pub fn body_box(ui: &mut Ui, id: u32) {
     let cell_w = area.w / cols as f32;
     let drop_vis = ui.st.desk_drop.as_ref();
     let dragging = drop_vis.and_then(|d| d.dragging);
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (idx, item) in b.items.iter().enumerate() {
         let row = idx / cols;
         let col = idx % cols;
         let cell = rect(area.x + col as f32 * cell_w, area.y + row as f32 * TILE_H, cell_w, TILE_H);
-        if !ui.p.sees(cell) {
-            continue;
-        }
-        if dragging == Some((id, idx)) {
-            ui.p.stroke(cell.inset(4.0, 4.0), 10.0, 1.0, ui.c.faint);
-        }
         let icon_r = rect(cell.cx() - 20.0, cell.y + 8.0, 40.0, 40.0);
         let label_r = rect(cell.x + 4.0, cell.y + 57.0, (cell.w - 8.0).max(1.0), 26.0);
-        let (icon, name, running) = match item {
+        let is_dragged = dragging == Some((id, idx));
+        let (base_key, bmp, name, running) = match item {
             DesktopItem::App { id: app_id } => {
                 let is_running = ui.st.tasks.iter().any(|t| t.id.eq_ignore_ascii_case(app_id) && !t.windows.is_empty());
-                (IconRef::App(app_id.clone()), ui.st.app_name(app_id), is_running)
+                (format!("app:{app_id}"), ui.st.app_icon(app_id), ui.st.app_name(app_id), is_running)
             }
             DesktopItem::Path { path, label } => {
                 let shown = if label.is_empty() { path_label(path) } else { label.clone() };
-                (IconRef::File(path.clone()), shown, false)
+                (format!("path:{path}"), ui.st.icon(path), shown, false)
             }
         };
-        ui.picture(&icon, icon_r);
-        if running {
-            ui.p.fill(rect(cell.cx() - 6.0, icon_r.bottom() + 3.5, 12.0, 3.0), 1.5, accent);
+        let occ = {
+            let e = seen.entry(base_key).or_insert(0);
+            let n = *e;
+            *e += 1;
+            n
+        };
+        let sprite_key = item_sprite_key(id, item, occ);
+        let draw = match bmp {
+            Some(b) => Drawn::Icon(b, if is_dragged { 0.38 } else { 1.0 }),
+            None => Drawn::Letter(name.clone()),
+        };
+        ui.out.sprites.push(Sprite { key: sprite_key.clone(), r: icon_r, draw, badge: None, magnify: false });
+        if ui.p.sees(cell) {
+            if is_dragged {
+                ui.p.stroke(cell.inset(4.0, 4.0), 10.0, 1.0, ui.c.faint);
+            }
+            if running {
+                ui.p.fill(rect(cell.cx() - 6.0, icon_r.bottom() + 3.5, 12.0, 3.0), 1.5, accent);
+            }
+            ui.center(&name, label_r, 11.5, 500, if is_dragged { ui.c.faint } else { ui.c.text });
         }
-        ui.center(&name, label_r, 11.5, 500, if dragging == Some((id, idx)) { ui.c.faint } else { ui.c.text });
-        let s = ui.spot(cell.inset(2.0, 2.0), &name, 10.0, Act::DesktopOpenItem(id, idx));
+        let s = ui.spot(cell.inset(2.0, 2.0), &name, 12.0, Act::DesktopOpenItem(id, idx));
+        s.pic = Some(sprite_key);
         s.tip = Some(name.clone());
         s.alt = Act::Open(What::Menu(Menu::DesktopItem(id, idx)));
     }
@@ -766,6 +807,42 @@ mod tests {
                     assert!(!out.spots.is_empty(), "{mode:?} {vibe:?} should emit interactive spots");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn desktop_box_hover_colors_and_item_sprites_respect_theme_and_high_contrast() {
+        let easel = crate::ui::tests::Easel::new();
+        let mut st = crate::ui::tests::state();
+        st.cfg.desktop.boxes.push(DesktopBox {
+            id: 5,
+            title: "Play".into(),
+            color: "#8b5cf6".into(),
+            vibe: BoxVibe::Neon,
+            items: vec![DesktopItem::App { id: "app.one".into() }, DesktopItem::Path { path: r"C:\demo.txt".into(), label: "Demo".into() }],
+            ..Default::default()
+        });
+        let (hov_dark, bloom_dark) = box_hover_colors(&st, 5);
+        assert!(hov_dark.a >= 0.25 && bloom_dark.a >= 0.45, "dark neon hover & bloom stand out over glass");
+
+        st.pal = smooth_core::color::Palette::new(false, rgb(0x3b82f6), 0.7);
+        let (hov_light, bloom_light) = box_hover_colors(&st, 5);
+        assert!(hov_light.a >= 0.16 && bloom_light.a >= 0.35, "light neon hover & bloom stand out over glass");
+
+        st.pal = smooth_core::color::Palette::contrast(smooth_core::color::Contrast {
+            window: rgb(0x000000),
+            text: rgb(0xffffff),
+            highlight: rgb(0xd6b4fd),
+            highlight_text: rgb(0x2b2b2b),
+            link: rgb(0x8080ff),
+        });
+        assert_eq!(box_hover_colors(&st, 5).0, st.pal.accent, "high contrast keeps system highlight");
+
+        let body_out = easel.draw(&st, crate::ui::tests::screen(1080.0), (DEFAULT_W, DEFAULT_H), |ui| body_box(ui, 5));
+        assert_eq!(body_out.sprites.len(), 2);
+        assert_eq!(body_out.spots.len(), 2);
+        for (sp, spot) in body_out.sprites.iter().zip(body_out.spots.iter()) {
+            assert_eq!(spot.pic.as_deref(), Some(sp.key.as_str()));
         }
     }
 }

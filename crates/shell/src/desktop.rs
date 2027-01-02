@@ -1,7 +1,7 @@
 //! Per-monitor desktop-layer composition host for Desktop Glass Folders.
 //! Always non-topmost and non-activating (`SmoothDesktop`), synchronized directly above `desktop_host`.
 use crate::state::{State, What};
-use crate::surface::{px, Cx, Place, Surface};
+use crate::surface::{px, Cx, Place, Poke, Surface};
 use crate::ui::{Ctx, Spot};
 use crate::views;
 use crate::win;
@@ -257,6 +257,10 @@ impl DeskLayer {
                     } else {
                         motion.follow()
                     };
+                    if !was_open && is_open_folder {
+                        let _ = s.glass.lift((0.0, 0.0), None);
+                        let _ = s.glass.press(false, None);
+                    }
                     if let Err(e) = s.update(&cx, &what, r, dirty, spring) {
                         if failed.is_ok() {
                             failed = Err(e);
@@ -468,6 +472,43 @@ impl DeskLayer {
         if let Some((_, _, _, rig)) = self.toys.get(&box_id).and_then(|t| t.buddy.as_ref()) {
             let _ = rig.lean(deg, motion);
         }
+    }
+
+    /// Subtle GPU lift on hover for compact 2×2 folder tiles (always clears cleanly when `on == false`).
+    pub fn hover_folder(&self, st: &State, box_id: u32, on: bool, motion: Motion) {
+        let Some(s) = self.boxes.get(&box_id) else { return };
+        if !on {
+            let _ = s.glass.lift((0.0, 0.0), motion.follow());
+            return;
+        }
+        if motion.reduced {
+            return;
+        }
+        let compact = st.cfg.desktop.boxes.iter().any(|b| b.id == box_id && b.mode == BoxMode::Folder && st.desk_open_folder != Some(box_id));
+        if compact {
+            let _ = s.glass.lift((0.0, -3.5 * self.scale), motion.bounce());
+        }
+    }
+
+    /// Tactile squeeze on press for compact 2×2 folder tiles.
+    pub fn press_folder(&self, st: &State, box_id: u32, down: bool, motion: Motion) {
+        let Some(s) = self.boxes.get(&box_id) else { return };
+        if !down {
+            let _ = s.glass.press(false, motion.bounce());
+            return;
+        }
+        if motion.reduced {
+            return;
+        }
+        let compact = st.cfg.desktop.boxes.iter().any(|b| b.id == box_id && b.mode == BoxMode::Folder && st.desk_open_folder != Some(box_id));
+        if compact {
+            let _ = s.glass.press(true, motion.feedback());
+        }
+    }
+
+    /// Play a tactile press/bounce/hop animation on one app tile inside a desktop box.
+    pub fn poke_tile(&mut self, st: &State, box_id: u32, key: &str, poke: Poke, motion: Motion) {
+        let _ = self.with(st, motion, box_id, |cx, s| s.page.poke_tile(cx, key, poke));
     }
 
     pub fn celebrate(&mut self, st: &State, box_id: u32, origin_dip: Option<(f32, f32)>, kind: Reaction, motion: Motion) {

@@ -867,14 +867,28 @@ impl App {
                 });
             }
             Act::DesktopOpenItem(box_id, idx) => {
-                let item = self.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id).and_then(|b| b.items.get(idx)).cloned();
-                if item.is_some() {
-                    self.celebrate_desk_box(box_id, Some((at.x, at.y)), smooth_compose::toy3d::Reaction::Launch);
+                let item_and_key = self.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id).and_then(|b| {
+                    let item = b.items.get(idx)?;
+                    let occ = b.items[..idx]
+                        .iter()
+                        .filter(|other| match (other, item) {
+                            (smooth_core::desktop::DesktopItem::App { id: a }, smooth_core::desktop::DesktopItem::App { id: b }) => a == b,
+                            (smooth_core::desktop::DesktopItem::Path { path: a, .. }, smooth_core::desktop::DesktopItem::Path { path: b, .. }) => a == b,
+                            _ => false,
+                        })
+                        .count();
+                    let key = crate::views::desktop::item_sprite_key(box_id, item, occ);
+                    Some((item.clone(), key))
+                });
+                if let Some((_, key)) = &item_and_key {
+                    let origin = if at.from.w > 0.0 && at.from.h > 0.0 { (at.from.cx(), at.from.y + 28.0) } else { (at.x, at.y) };
+                    self.poke_desk_tile(box_id, key, crate::surface::Poke::Hop(13.0));
+                    self.celebrate_desk_box(box_id, Some(origin), smooth_compose::toy3d::Reaction::Launch);
                     if self.st.desk_open_folder == Some(box_id) {
                         self.fold_desktop_folder();
                     }
                 }
-                match item {
+                match item_and_key.map(|(item, _)| item) {
                     Some(smooth_core::desktop::DesktopItem::App { id }) => {
                         if win::held(VK_SHIFT) {
                             self.launch(id, false);

@@ -14,6 +14,7 @@ use smooth_core::date::Date;
 use smooth_core::start::{Target, Tile, Zone};
 use smooth_core::{rect, Rect};
 use smooth_motion::{Motion, Spring};
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -88,6 +89,34 @@ impl Drop for DragIcon {
     }
 }
 
+/// One GPU-composited icon inside a scrolled `Body` (used by Desktop Glass Folders for lively
+/// hover pop/tilt, press squash, launch hop, and smooth reorder glides within the scroll clip).
+struct BodyTile {
+    sprite: Sprite,
+    holder: ContainerVisual,
+    layer: Layer,
+    shadow: Option<DropShadow>,
+    hop_until: Cell<Option<Instant>>,
+}
+
+fn tile_shadow_opacity(shadow: Option<&DropShadow>, to: f32, time: Duration) {
+    let Some(s) = shadow else { return };
+    if time.is_zero() {
+        let _ = s.StopAnimation(h!("Opacity"));
+        let _ = s.SetOpacity(to);
+        return;
+    }
+    if let Ok(c) = s.Compositor() {
+        if let Ok(a) = c.CreateScalarKeyFrameAnimation() {
+            let _ = a.InsertKeyFrame(1.0, to);
+            let _ = a.SetDuration(smooth_compose::glass::span(time));
+            let _ = s.StartAnimation(h!("Opacity"), &a);
+            return;
+        }
+    }
+    let _ = s.SetOpacity(to);
+}
+
 /// The scrolled part. It is painted in strips, and only the ones near the view exist.
 struct Body {
     clip: ContainerVisual,
@@ -95,6 +124,10 @@ struct Body {
     strips: BTreeMap<i32, Layer>,
     /// Only during a drag. The tile and its label travel together in the scroller.
     pins: HashMap<Tile, (Layer, Rect, bool)>,
+    /// Interactive GPU icon layers inside the scroller (kept above `hover`, clipped by `clip`).
+    tiles: HashMap<String, BodyTile>,
+    hovered_tile: RefCell<Option<(String, f32)>>,
+    hover_col: Color,
     hover: Frame,
     ring: Option<Frame>,
     focus: Option<Frame>,
@@ -117,17 +150,36 @@ struct Body {
     out: Out,
 }
 
+fn hover_color(cx: &Cx, w: &What) -> Color {
+    match w {
+        What::DesktopBox(id) => views::desktop::box_hover_colors(cx.st, *id).0,
+        _ => match cx.st.pal.edge {
+            Some(_) => cx.st.pal.accent,
+            None => cx.st.pal.glow,
+        },
+    }
+}
+
+fn bloom_color(cx: &Cx, w: &What) -> Color {
+    match w {
+        What::DesktopBox(id) => views::desktop::box_hover_colors(cx.st, *id).1,
+        _ => {
+            let c = cx.st.pal.glow;
+            c.alpha((c.a * 3.2).min(0.5))
+        }
+    }
+}
+
 /// What shows where the pointer is: a light, or a frame in a contrast theme.
-fn hover(cx: &Cx, area: (f32, f32)) -> Result<Frame> {
-    let pal = &cx.st.pal;
-    match pal.edge {
-        Some(_) => Frame::new(cx.gfx, area, (2.0 * cx.scale).round(), pal.accent),
-        None => Frame::new(cx.gfx, area, 0.0, pal.glow),
+fn hover(cx: &Cx, area: (f32, f32), col: Color) -> Result<Frame> {
+    match cx.st.pal.edge {
+        Some(_) => Frame::new(cx.gfx, area, (2.0 * cx.scale).round(), col),
+        None => Frame::new(cx.gfx, area, 0.0, col),
     }
 }
 
 impl Body {
-    fn new(cx: &Cx, host: &ContainerVisual, area: Rect, total: f32, day: Option<Date>) -> Result<Body> {
+    fn new(cx: &Cx, w: &What, host: &ContainerVisual, area: Rect, total: f32, day: Option<Date>) -> Result<Body> {
         let c = &cx.gfx.compositor;
         let k = cx.scale;
         let a = px(area, k);
@@ -137,7 +189,8 @@ impl Body {
         clip.SetClip(&c.CreateInsetClip()?)?;
         let scroller = c.CreateContainerVisual()?;
         clip.Children()?.InsertAtTop(&scroller)?;
-        let hover = hover(cx, (a.w, total * k))?;
+        let hover_col = hover_color(cx, w);
+        let hover = hover(cx, (a.w, total * k), hover_col)?;
         scroller.Children()?.InsertAtTop(&hover.visual)?;
         let thumb = c.CreateSpriteVisual()?;
         thumb.SetBrush(&c.CreateColorBrushWithColor(smooth_compose::glass::ui_color(cx.st.pal.faint))?)?;
@@ -149,6 +202,9 @@ impl Body {
             scroller,
             strips: BTreeMap::new(),
             pins: HashMap::new(),
+            tiles: HashMap::new(),
+            hovered_tile: RefCell::new(None),
+            hover_col,
             hover,
             ring: None,
             focus: None,
@@ -181,10 +237,17 @@ impl Body {
             }
             keep
         });
+        let want_hover = hover_color(cx, w);
+        if want_hover != self.hover_col {
+            self.hover.color(cx.gfx, want_hover)?;
+            self.hover_col = want_hover;
+        }
+        let mut painted = false;
         for i in from..=to {
             if self.strips.contains_key(&i) && !again {
                 continue;
             }
+            painted = true;
             let (y, h) = strip(i, self.total, k);
             let fresh = !self.strips.contains_key(&i);
             if fresh {
@@ -211,6 +274,9 @@ impl Body {
                 }
                 kids.InsertAtBottom(&l.visual)?;
             }
+        }
+        if painted {
+            self.sync_tiles(cx)?;
         }
         if !self.pins.is_empty() || !self.out.pin_cells.is_empty() && cx.st.pin_drag.is_some() {
             self.moving_pins(cx, w)?;
@@ -246,6 +312,181 @@ impl Body {
         }
         Ok(())
     }
+    fn sync_tiles(&mut self, cx: &Cx) -> Result<()> {
+        if self.tiles.is_empty() && self.out.sprites.is_empty() {
+            return Ok(());
+        }
+        let k = cx.scale;
+        let kids = self.scroller.Children()?;
+        let first = self.tiles.is_empty();
+        let mut old = std::mem::take(&mut self.tiles);
+        for s in &self.out.sprites {
+            let r = px(s.r, k);
+            let prev = old.remove(&s.key);
+            let fresh = prev.is_none();
+            let mut tile = match prev {
+                Some(t) => t,
+                None => {
+                    let holder = cx.gfx.compositor.CreateContainerVisual()?;
+                    let layer = cx.gfx.layer()?;
+                    let shadow = if cx.st.pal.edge.is_none() {
+                        let sh = cx.gfx.compositor.CreateDropShadow()?;
+                        sh.SetBlurRadius(10.0 * k)?;
+                        sh.SetOffset(Vector3 { X: 0.0, Y: 5.0 * k, Z: 0.0 })?;
+                        sh.SetOpacity(0.0)?;
+                        layer.visual.SetShadow(&sh)?;
+                        Some(sh)
+                    } else {
+                        None
+                    };
+                    holder.Children()?.InsertAtTop(&layer.visual)?;
+                    kids.InsertAtTop(&holder)?;
+                    BodyTile { sprite: s.clone(), holder, layer, shadow, hop_until: Cell::new(None) }
+                }
+            };
+            let changed = tile.sprite.draw != s.draw || tile.sprite.r.w != s.r.w || tile.sprite.r.h != s.r.h;
+            if fresh || changed || tile.layer.stale() {
+                // Paint at 1.5x so the 1.15x hover bounce stays crisp on every DPI.
+                tile.layer.paint(s.r.w, s.r.h, k * 1.5, |p| {
+                    let a = p.area();
+                    draw_sprite(p, &cx.st.pal, &s.draw, a)
+                })?;
+                tile.layer.stretch()?;
+                tile.layer.visual.SetSize(Vector2 { X: r.w, Y: r.h })?;
+                tile.holder.SetSize(Vector2 { X: r.w, Y: r.h })?;
+                if let Some(sh) = &tile.shadow {
+                    sh.SetMask(tile.layer.brush())?;
+                }
+            }
+            if fresh || changed {
+                // Pivot near the bottom edge so hover lift, tilt, and squash-and-stretch feel grounded.
+                tile.layer.visual.SetCenterPoint(Vector3 { X: r.w * 0.5, Y: r.h * 0.88, Z: 0.0 })?;
+            }
+            glide(&tile.holder, r.x, r.y, cx.motion.follow().filter(|_| !fresh))?;
+            if fresh && !first && !cx.motion.reduced {
+                fade(&tile.holder, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
+                scale(&tile.layer.visual, Some(0.45), 1.0, cx.motion.bounce(), Duration::ZERO)?;
+            }
+            tile.sprite = s.clone();
+            self.tiles.insert(s.key.clone(), tile);
+        }
+        for (key, tile) in old {
+            let mut hov = self.hovered_tile.borrow_mut();
+            if hov.as_ref().is_some_and(|(k, _)| *k == key) {
+                *hov = None;
+            }
+            drop(hov);
+            let _ = kids.Remove(&tile.holder);
+        }
+        Ok(())
+    }
+
+    fn hover_tile(&self, cx: &Cx, key: Option<&str>, tilt_norm_x: f32) -> Result<()> {
+        if self.tiles.is_empty() {
+            *self.hovered_tile.borrow_mut() = None;
+            return Ok(());
+        }
+        let target = if cx.motion.reduced { None } else { key.filter(|k| self.tiles.contains_key(*k)) };
+        let mut hov = self.hovered_tile.borrow_mut();
+        let same = hov.as_ref().map(|(k, _)| k.as_str()) == target;
+        if !same {
+            if let Some((prev_key, _)) = hov.take() {
+                if let Some(tile) = self.tiles.get(&prev_key) {
+                    let hopping = tile.hop_until.get().is_some_and(|t| Instant::now() < t);
+                    if !hopping {
+                        let v: Visual = tile.layer.visual.cast()?;
+                        let spring = cx.motion.follow();
+                        scale(&v, None, 1.0, spring, Duration::ZERO)?;
+                        go(&v, h!("Offset.Y"), None, 0.0, spring, Duration::ZERO)?;
+                        go(&v, h!("RotationAngleInDegrees"), None, 0.0, spring, Duration::ZERO)?;
+                    }
+                    tile_shadow_opacity(tile.shadow.as_ref(), 0.0, cx.motion.content_out());
+                }
+            }
+        }
+        let Some(k) = target else { return Ok(()) };
+        let Some(tile) = self.tiles.get(k) else { return Ok(()) };
+        if tile.hop_until.get().is_some_and(|t| Instant::now() < t) {
+            *hov = Some((k.to_owned(), 0.0));
+            return Ok(());
+        }
+        let v: Visual = tile.layer.visual.cast()?;
+        let tilt = (tilt_norm_x.clamp(-1.0, 1.0) * 6.0).clamp(-6.0, 6.0);
+        if !same {
+            let bounce = cx.motion.bounce();
+            scale(&v, None, 1.15, bounce, Duration::ZERO)?;
+            go(&v, h!("Offset.Y"), None, -4.5 * cx.scale, bounce, Duration::ZERO)?;
+            go(&v, h!("RotationAngleInDegrees"), None, tilt, cx.motion.feedback(), Duration::ZERO)?;
+            tile_shadow_opacity(tile.shadow.as_ref(), 0.36, cx.motion.content_in());
+            *hov = Some((k.to_owned(), tilt));
+        } else if let Some((_, last_tilt)) = hov.as_mut() {
+            if (tilt - *last_tilt).abs() >= 0.8 {
+                go(&v, h!("RotationAngleInDegrees"), None, tilt, cx.motion.feedback(), Duration::ZERO)?;
+                *last_tilt = tilt;
+            }
+        }
+        Ok(())
+    }
+
+    fn poke_tile(&self, cx: &Cx, key: &str, p: Poke) -> Result<()> {
+        let Some(tile) = self.tiles.get(key) else { return Ok(()) };
+        if cx.motion.reduced {
+            return Ok(());
+        }
+        let v: Visual = tile.layer.visual.cast()?;
+        match p {
+            Poke::Down => {
+                tile.hop_until.set(None);
+                let mut hov = self.hovered_tile.borrow_mut();
+                if hov.as_ref().is_some_and(|(k, _)| k == key) {
+                    *hov = None;
+                }
+                scale(&v, None, 0.84, cx.motion.feedback(), Duration::ZERO)?;
+                go(&v, h!("Offset.Y"), None, 2.0 * cx.scale, cx.motion.feedback(), Duration::ZERO)?;
+                go(&v, h!("RotationAngleInDegrees"), None, 0.0, cx.motion.feedback(), Duration::ZERO)?;
+                tile_shadow_opacity(tile.shadow.as_ref(), 0.14, cx.motion.content_in());
+                Ok(())
+            }
+            Poke::Up => {
+                if tile.hop_until.get().is_some_and(|t| Instant::now() < t) {
+                    return Ok(());
+                }
+                scale(&v, None, 1.0, cx.motion.bounce(), Duration::ZERO)?;
+                go(&v, h!("Offset.Y"), None, 0.0, cx.motion.bounce(), Duration::ZERO)?;
+                tile_shadow_opacity(tile.shadow.as_ref(), 0.0, cx.motion.content_out());
+                Ok(())
+            }
+            Poke::Hop(high) => {
+                let dur = cx.motion.hop().mul_f32((high / LEAP).sqrt().min(1.0));
+                go(&v, h!("RotationAngleInDegrees"), None, 0.0, cx.motion.feedback(), Duration::ZERO)?;
+                tile_shadow_opacity(tile.shadow.as_ref(), 0.28, cx.motion.content_in());
+                if dur.is_zero() {
+                    tile.hop_until.set(None);
+                    scale(&v, None, 1.0, cx.motion.bounce(), Duration::ZERO)
+                } else {
+                    tile.hop_until.set(Some(Instant::now() + dur));
+                    *self.hovered_tile.borrow_mut() = Some((key.to_owned(), 0.0));
+                    play::hop(&v, (0.0, -high * cx.scale), dur)
+                }
+            }
+            Poke::Dip => play::dip(&v, (0.0, 6.0 * cx.scale), cx.motion.bounce()),
+        }
+    }
+
+    fn settle_tiles(&self, k: f32) -> Result<()> {
+        *self.hovered_tile.borrow_mut() = None;
+        for tile in self.tiles.values() {
+            tile.hop_until.set(None);
+            let r = px(tile.sprite.r, k);
+            glide(&tile.holder, r.x, r.y, None)?;
+            glide(&tile.layer.visual, 0.0, 0.0, None)?;
+            scale(&tile.layer.visual, None, 1.0, None, Duration::ZERO)?;
+            put(&tile.layer.visual, h!("RotationAngleInDegrees"), 0.0)?;
+            tile_shadow_opacity(tile.shadow.as_ref(), 0.0, Duration::ZERO);
+        }
+        Ok(())
+    }
+
     /// Keep in the middle what belongs there. A list that has only just come begins with it.
     fn middle(&mut self, cx: &Cx, w: &What) -> Result<()> {
         let before = std::mem::replace(&mut self.centre, self.out.centre);
@@ -464,6 +705,8 @@ pub struct Page {
     /// The list of the day, which scrolls apart from the other one.
     day: Option<Body>,
     hover: Option<Frame>,
+    hover_col: Color,
+    bloom_col: Color,
     ring: Option<Frame>,
     focus: Option<Frame>,
     caret: Option<Caret>,
@@ -503,6 +746,8 @@ impl Page {
             body: None,
             day: None,
             hover: None,
+            hover_col: cx.st.pal.glow,
+            bloom_col: cx.st.pal.glow.alpha((cx.st.pal.glow.a * 3.2).min(0.5)),
             ring: None,
             focus: None,
             caret: None,
@@ -545,7 +790,7 @@ impl Page {
         let mut b = match was {
             Some(b) if !swap && b.area == area && b.total == total && b.day == day => b,
             was => {
-                let mut b = Body::new(cx, &self.root, area, total, day)?;
+                let mut b = Body::new(cx, w, &self.root, area, total, day)?;
                 if swap {
                     b.scroll = 0.0;
                     fade(&b.clip, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
@@ -598,6 +843,14 @@ impl Page {
             fade(&self.chrome.visual, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
             self.part_out(cx, old.visual.cast()?, true)?;
         }
+        let want_hover = hover_color(cx, w);
+        if want_hover != self.hover_col {
+            self.hover_col = want_hover;
+            if let Some(f) = &self.hover {
+                f.color(cx.gfx, want_hover)?;
+            }
+        }
+        self.bloom_col = bloom_color(cx, w);
         let mut out = Out::default();
         self.chrome.paint(at.w, at.h, k, |p| {
             let mut ui = Ui::new(p, cx.st, cx.ctx);
@@ -910,7 +1163,24 @@ impl Page {
             glide(&p.visual, 0.0, 0.0, None)?;
             scale(&p.visual, None, 1.0, None, Duration::ZERO)?;
         }
+        if let Some(b) = &self.body {
+            b.settle_tiles(k)?;
+        }
         Ok(())
+    }
+
+    pub fn hover_tile(&self, cx: &Cx, key: Option<&str>, tilt_norm_x: f32) -> Result<()> {
+        match &self.body {
+            Some(b) => b.hover_tile(cx, key, tilt_norm_x),
+            None => Ok(()),
+        }
+    }
+
+    pub fn poke_tile(&self, cx: &Cx, key: &str, p: Poke) -> Result<()> {
+        match &self.body {
+            Some(b) => b.poke_tile(cx, key, p),
+            None => Ok(()),
+        }
     }
     /// The mark lies on its side while Start is open.
     pub fn turn(&mut self, cx: &Cx, on: bool) -> Result<()> {
@@ -936,8 +1206,7 @@ impl Page {
         }
         let time = cx.motion.bloom();
         let Some(((x, y), (r, q))) = at.zip(self.spot(p).and_then(|s| Some((s.r, s.glow?)))).filter(|_| !time.is_zero()) else { return Ok(()) };
-        let c = cx.st.pal.glow;
-        let light = c.alpha((c.a * 3.2).min(0.5));
+        let light = self.bloom_col;
         // Above what is painted, below what moves.
         let (host, above, x, y): (_, Visual, _, _) = match self.part(p) {
             Some(b) => (b.scroller.clone(), b.hover.visual.cast()?, x - b.area.x, y - b.area.y + b.scroll),
@@ -1037,7 +1306,7 @@ impl Page {
         match glow {
             Some((Place::Chrome(_), r, q)) => {
                 if self.hover.is_none() {
-                    let f = hover(cx, (self.size.w, self.size.h))?;
+                    let f = hover(cx, (self.size.w, self.size.h), self.hover_col)?;
                     self.root.Children()?.InsertAbove(&f.visual, &self.chrome.visual)?;
                     self.hover = Some(f);
                 }
@@ -1479,5 +1748,44 @@ mod tests {
 
         let hc_base = Palette::contrast(Contrast { window: rgb(0x000000), text: rgb(0xffffff), highlight: rgb(0xd6b4fd), highlight_text: rgb(0x2b2b2b), link: rgb(0x8080ff) });
         assert_eq!(desk_palette(&hc_base, 0.18), hc_base, "high contrast theme stays 100% opaque and untouched");
+    }
+
+    #[test]
+    fn desktop_body_tiles_hover_press_hop_and_settle_cleanly() {
+        use crate::ui::tests::{screen, state, Easel};
+        use smooth_core::desktop::{DesktopBox, DesktopItem};
+        let easel = Easel::new();
+        let mut st = state();
+        st.cfg.desktop.boxes.push(DesktopBox {
+            id: 7,
+            title: "Apps".into(),
+            color: "#3b82f6".into(),
+            items: vec![DesktopItem::App { id: "app.a".into() }, DesktopItem::App { id: "app.b".into() }],
+            ..Default::default()
+        });
+        let lens = Lens::new(&easel.gfx).unwrap();
+        let cx = Cx { gfx: &easel.gfx, st: &st, motion: Motion::default(), ctx: screen(1080.0), scale: 1.0, lens: &lens };
+        let style = GlassStyle::new(&easel.gfx, smooth_compose::Backdrop::Solid, 1.0, (0.0, 1.0), (0.0, 1.0)).unwrap();
+        let s = Surface::new(&cx, &style, (1920.0, 1080.0), &What::DesktopBox(7), rect(40.0, 40.0, 320.0, 260.0), (0.5, 0.0)).unwrap();
+        let body = s.page.body.as_ref().expect("desktop box builds scrollable body");
+        assert_eq!(body.tiles.len(), 2, "each desktop item gets a GPU tile visual inside Body.scroller");
+        let key = body.out.spots[0].pic.clone().expect("desktop item spot carries sprite key");
+        assert!(body.tiles.contains_key(&key));
+
+        s.page.hover_tile(&cx, Some(&key), 0.75).unwrap();
+        assert!(body.hovered_tile.borrow().as_ref().is_some_and(|(k, _)| k == &key));
+        s.page.poke_tile(&cx, &key, Poke::Down).unwrap();
+        s.page.poke_tile(&cx, &key, Poke::Up).unwrap();
+        s.page.poke_tile(&cx, &key, Poke::Hop(13.0)).unwrap();
+        // Immediate re-hover right after launch must not cancel the active hop.
+        assert!(body.tiles[&key].hop_until.get().is_some());
+        s.page.hover_tile(&cx, Some(&key), 0.2).unwrap();
+        assert!(body.tiles[&key].hop_until.get().is_some());
+
+        s.page.hover_tile(&cx, None, 0.0).unwrap();
+        s.page.settle(1.0).unwrap();
+        assert!(body.hovered_tile.borrow().is_none());
+        assert!(body.tiles[&key].hop_until.get().is_none());
+        assert_eq!(smooth_compose::rest(Instant::now()), None);
     }
 }

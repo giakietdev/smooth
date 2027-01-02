@@ -2439,6 +2439,12 @@ impl App {
             d.celebrate(&self.st, box_id, origin_dip, kind, self.motion);
         }
     }
+    /// Trigger a tactile GPU bounce/hop on one app tile inside a desktop box.
+    pub fn poke_desk_tile(&mut self, box_id: u32, key: &str, poke: crate::surface::Poke) {
+        if let Some(d) = self.desks.iter_mut().find(|d| d.boxes.contains_key(&box_id)) {
+            d.poke_tile(&self.st, box_id, key, poke, self.motion);
+        }
+    }
     /// Queue background decoding for any `"file:<path>"` custom stickers present in `config.toml` and not yet cached.
     pub fn preload_desk_buddies(&mut self) {
         let mut missing = Vec::new();

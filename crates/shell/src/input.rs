@@ -177,7 +177,11 @@ impl App {
             if let Some(prev_id) = self.st.desk_hovered_box {
                 if let Some(prev_desk) = self.desks.iter().find(|d| d.boxes.contains_key(&prev_id)) {
                     prev_desk.leave_toy(prev_id, self.motion);
+                    prev_desk.hover_folder(&self.st, prev_id, false, self.motion);
                 }
+            }
+            if let Some(next_id) = hovered_box {
+                self.desks[dn].hover_folder(&self.st, next_id, true, self.motion);
             }
             self.st.desk_hovered_box = hovered_box;
             self.dirty |= topic::DESKTOP;
@@ -202,17 +206,52 @@ impl App {
             };
             win::set_cursor(cursor);
         }
+        if let (Some((_, id, Some(place))), Some(pt)) = (hit, at) {
+            let target = self.desks[dn].spot(id, place).and_then(|(spot, r)| {
+                let key = spot.pic.clone()?;
+                let tilt_nx = ((pt.0 - r.cx()) / (r.w * 0.5).max(1.0)).clamp(-1.0, 1.0);
+                Some((key, tilt_nx))
+            });
+            let _ = self.desks[dn].with(&self.st, self.motion, id, |cx, s| match &target {
+                Some((key, tilt_nx)) => s.page.hover_tile(cx, Some(key), *tilt_nx),
+                None => s.page.hover_tile(cx, None, 0.0),
+            });
+        }
         if hit == self.desk_hover {
             return;
         }
         let was = std::mem::replace(&mut self.desk_hover, hit);
         if let Some((w, id, _)) = was.filter(|w| hit.is_none_or(|h| (h.0, h.1) != (w.0, w.1))) {
             if let Some(k) = self.desk_index(w) {
-                let _ = self.desks[k].with(&self.st, self.motion, id, |cx, s| s.page.hover(cx, None));
+                let _ = self.desks[k].with(&self.st, self.motion, id, |cx, s| {
+                    let _ = s.page.hover_tile(cx, None, 0.0);
+                    s.page.hover(cx, None)
+                });
             }
         }
         if let Some((_, id, place)) = hit {
-            let _ = self.desks[dn].with(&self.st, self.motion, id, |cx, s| s.page.hover(cx, place));
+            let _ = self.desks[dn].with(&self.st, self.motion, id, |cx, s| {
+                if place.is_none() {
+                    let _ = s.page.hover_tile(cx, None, 0.0);
+                }
+                s.page.hover(cx, place)
+            });
+        }
+    }
+
+    /// Tactile press/release feedback on a desktop box spot (accent bloom + icon squash or compact folder squeeze).
+    fn desk_feel(&mut self, dn: usize, box_id: u32, place: Place, at: Option<(f32, f32)>) {
+        let spot_info = self.desks[dn].spot(box_id, place).map(|(s, _)| (s.pic.clone(), matches!(s.act, Act::DesktopToggleFolder(_))));
+        let _ = self.desks[dn].with(&self.st, self.motion, box_id, |cx, s| {
+            let local = at.map(|(x, y)| (x - s.rect.x, y - s.rect.y));
+            s.page.press(cx, place, local)?;
+            if let Some(key) = spot_info.as_ref().and_then(|(pic, _)| pic.as_deref()) {
+                s.page.poke_tile(cx, key, if at.is_some() { Poke::Down } else { Poke::Up })?;
+            }
+            Ok::<(), windows::core::Error>(())
+        });
+        if spot_info.is_some_and(|(_, is_folder)| is_folder) {
+            self.desks[dn].press_folder(&self.st, box_id, at.is_some(), self.motion);
         }
     }
 
@@ -314,7 +353,7 @@ impl App {
                 Grab::DeskPress { win, box_id, place, button: Button::Left, x: px, y: py, item: Some(idx), .. } if *win == h => {
                     if (x - *px).hypot(y - *py) > DESK_ITEM_DRAG {
                         let (box_id, place, idx) = (*box_id, *place, *idx);
-                        let _ = self.desks[dn].with(&self.st, self.motion, box_id, |cx, s| s.page.press(cx, place, None));
+                        self.desk_feel(dn, box_id, place, None);
                         self.grab = Grab::DeskItem { win: h, src_box: box_id, src_idx: idx };
                         self.drag_desk_item(sx, sy);
                     }
@@ -322,7 +361,8 @@ impl App {
                 Grab::DeskPress { win, box_id, place, button: Button::Left, x: px, y: py, folder_drag: true, .. } if *win == h => {
                     if (x - *px).hypot(y - *py) > DESK_ITEM_DRAG && !self.st.cfg.desktop.locked {
                         let (box_id, place, px, py) = (*box_id, *place, *px, *py);
-                        let _ = self.desks[dn].with(&self.st, self.motion, box_id, |cx, s| s.page.press(cx, place, None));
+                        self.desk_feel(dn, box_id, place, None);
+                        self.desks[dn].hover_folder(&self.st, box_id, false, self.motion);
                         if let (Some(b), Some(r)) = (self.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id), self.desks[dn].box_rect(box_id)) {
                             win::set_cursor(win::Cursor::Move);
                             self.grab = Grab::DeskMove { win: h, box_id, grip: (px - r.x, py - r.y), orig: (b.x, b.y), last_x: x, lean: 0.0 };
@@ -859,7 +899,7 @@ impl App {
                                 _ => None,
                             };
                             let folder_drag = matches!(spot.act, Act::DesktopToggleFolder(_)) && self.st.desk_open_folder != Some(box_id) && !self.st.cfg.desktop.locked;
-                            let _ = self.desks[dn].with(&self.st, self.motion, box_id, |cx, s| s.page.press(cx, place, Some((x - s.rect.x, y - s.rect.y))));
+                            self.desk_feel(dn, box_id, place, Some((x, y)));
                             win::capture(Some(h));
                             self.grab = Grab::DeskPress { win: h, box_id, place, label: spot.label, button, x, y, item, folder_drag };
                         }
@@ -1055,7 +1095,7 @@ impl App {
             win::capture(None);
             match grab {
                 Grab::DeskPress { win, box_id, place, label, button: b, .. } => {
-                    let _ = self.desks[dn].with(&self.st, self.motion, box_id, |cx, s| s.page.press(cx, place, None));
+                    self.desk_feel(dn, box_id, place, None);
                     if win == h && b == button && self.desks[dn].hit(x, y) == Some((box_id, Some(place))) {
                         if let Some((spot, from)) = self.desks[dn].spot(box_id, place).map(|(s, r)| (s.clone(), r)) {
                             if spot.label == label {
@@ -1235,7 +1275,7 @@ impl App {
             Grab::Tray => self.drop_tray(true),
             Grab::DeskPress { win, box_id, place, .. } => {
                 if let Some(dn) = self.desk_index(win) {
-                    let _ = self.desks[dn].with(&self.st, self.motion, box_id, |cx, s| s.page.press(cx, place, None));
+                    self.desk_feel(dn, box_id, place, None);
                 }
             }
             Grab::DeskMove { win, box_id, orig, .. } => {

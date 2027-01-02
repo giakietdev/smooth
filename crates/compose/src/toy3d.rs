@@ -299,25 +299,30 @@ pub struct SparkleAtlas {
     star: CompositionSurfaceBrush,
     heart: CompositionSurfaceBrush,
     dot: CompositionSurfaceBrush,
+    ring: CompositionSurfaceBrush,
     generation: u64,
     sequence: Cell<u32>,
 }
 
 impl SparkleAtlas {
     pub fn new(gfx: &Rc<Gfx>, scale: f32) -> Result<Self> {
-        let tile = |draw: fn(&Painter)| -> Result<CompositionSurfaceBrush> {
+        let tile = |side: f32, draw: fn(&Painter)| -> Result<CompositionSurfaceBrush> {
             let layer = gfx.layer()?;
-            layer.paint(16.0, 16.0, scale, |p| draw(p))?;
+            layer.paint(side, side, scale, |p| draw(p))?;
             layer.stretch()?;
             Ok(layer.brush().clone())
         };
-        let star = tile(|p| icon(p, p.area(), Reaction::Sparkle, Color::WHITE))?;
-        let heart = tile(|p| icon(p, p.area(), Reaction::Heart, rgb(0xff628f)))?;
-        let dot = tile(|p| {
+        let star = tile(16.0, |p| icon(p, p.area(), Reaction::Sparkle, Color::WHITE))?;
+        let heart = tile(16.0, |p| icon(p, p.area(), Reaction::Heart, rgb(0xff628f)))?;
+        let dot = tile(16.0, |p| {
             p.fill_gradient(p.area().inset(2., 2.), 6., &[(0., rgb(0xfff5a8)), (1., rgb(0xff9a19))], false);
             p.circle(6.2, 5.8, 1.8, Color::WHITE.alpha(0.9));
         })?;
-        Ok(Self { star, heart, dot, generation: gfx.generation(), sequence: Cell::new(0) })
+        let ring = tile(32.0, |p| {
+            p.stroke(p.area().inset(2.5, 2.5), 13.5, 2.4, Color::WHITE);
+            p.stroke(p.area().inset(4.5, 4.5), 11.5, 1.0, Color::WHITE.alpha(0.45));
+        })?;
+        Ok(Self { star, heart, dot, ring, generation: gfx.generation(), sequence: Cell::new(0) })
     }
 
     pub fn generation(&self) -> u64 {
@@ -345,12 +350,36 @@ impl SparkleBurst {
         star.SetSource(&c.CreateColorBrushWithColor(ui_color(accent.mix(Color::WHITE, 0.32)))?)?;
         star.SetMask(&atlas.star)?;
         let brushes: [CompositionBrush; 3] = [star.cast()?, atlas.heart.cast()?, atlas.dot.cast()?];
-        let opacity = frames(c, time, &[(0.0, 0.0), (0.1, 1.0), (0.62, 1.0), (1.0, 0.0)])?;
+        let opacity = frames(c, time, &[(0.0, 0.0), (0.1, 1.0), (0.66, 1.0), (1.0, 0.0)])?;
         let size = c.CreateVector3KeyFrameAnimation()?;
         size.SetDuration(span(time))?;
-        for (t, k) in [(0.0, 0.3), (0.25, 1.1), (1.0, 0.0)] {
+        for (t, k) in [(0.0, 0.35), (0.24, 1.24), (1.0, 0.0)] {
             size.InsertKeyFrame(t, Vector3::new(k, k, k))?;
         }
+
+        let kids = root.Children()?;
+        // Expanding accent shockwave ring right around the clicked icon or poked mascot.
+        let ring_mask = c.CreateMaskBrush()?;
+        ring_mask.SetSource(&c.CreateColorBrushWithColor(ui_color(accent.mix(Color::WHITE, 0.35)))?)?;
+        ring_mask.SetMask(&atlas.ring)?;
+        let ring_side = 44.0 * scale;
+        let ring_half = ring_side * 0.5;
+        let ring_vis = c.CreateSpriteVisual()?;
+        ring_vis.SetBrush(&ring_mask)?;
+        ring_vis.SetSize(Vector2::new(ring_side, ring_side))?;
+        ring_vis.SetOffset(Vector3::new(-ring_half, -ring_half, 0.0))?;
+        ring_vis.SetCenterPoint(Vector3::new(ring_half, ring_half, 0.0))?;
+        let ring_time = time.mul_f32(0.75);
+        let ring_ease = c.CreateCubicBezierEasingFunction(Vector2::new(0.16, 1.0), Vector2::new(0.3, 1.0))?;
+        let ring_scale = c.CreateVector3KeyFrameAnimation()?;
+        ring_scale.SetDuration(span(ring_time))?;
+        ring_scale.InsertKeyFrame(0.0, Vector3::new(0.28, 0.28, 1.0))?;
+        let ring_end = if motion.style == Style::Calm { 1.25 } else { 1.65 };
+        ring_scale.InsertKeyFrameWithEasingFunction(1.0, Vector3::new(ring_end, ring_end, 1.0), &ring_ease)?;
+        let ring_op = frames(c, ring_time, &[(0.0, 0.0), (0.14, 0.85), (0.55, 0.40), (1.0, 0.0)])?;
+        ring_vis.StartAnimation(h!("Scale"), &ring_scale)?;
+        ring_vis.StartAnimation(h!("Opacity"), &ring_op)?;
+        kids.InsertAtTop(&ring_vis)?;
 
         let seq = atlas.sequence.get().wrapping_add(1);
         atlas.sequence.set(seq);
@@ -363,10 +392,9 @@ impl SparkleBurst {
         };
         let linear = c.CreateLinearEasingFunction()?;
         let reach = if motion.style == Style::Calm { 0.55 } else { 1.0 } * scale;
-        let kids = root.Children()?;
-        for i in 0..9 {
+        for i in 0..11 {
             let particle = c.CreateSpriteVisual()?;
-            let side = (10.0 + 5.0 * sample()) * scale;
+            let side = (12.0 + 6.0 * sample()) * scale;
             let half = side * 0.5;
             particle.SetBrush(&brushes[i % 3])?;
             particle.SetSize(Vector2::new(side, side))?;
@@ -376,9 +404,9 @@ impl SparkleBurst {
 
             // Linear interpolation avoids an ease at every sample of the arc.
             // Depth brings alternating particles towards the viewer.
-            let angle = (i as f32 - 4.0 + (sample() - 0.5) * 0.65) * 0.25;
+            let angle = (i as f32 - 5.0 + (sample() - 0.5) * 0.65) * 0.24;
             let (dx, dy) = angle.sin_cos();
-            let speed = (93.0 + sample() * 46.0) * reach;
+            let speed = (104.0 + sample() * 52.0) * reach;
             let depth = sign * (18.0 + sample() * 38.0) * reach;
             let path = c.CreateVector3KeyFrameAnimation()?;
             path.SetDuration(span(time))?;
@@ -574,7 +602,7 @@ mod tests {
             assert!((start + duration..=Instant::now() + duration).contains(&burst.until()));
             assert_eq!(burst.root.Parent()?, host);
             assert_eq!(burst.root.TransformMatrix()?.M34, -1.0 / 630.0);
-            assert_eq!(burst.root.Children()?.Count()?, 9);
+            assert_eq!(burst.root.Children()?.Count()?, 12);
             drop(burst);
             assert_eq!(host.Children()?.Count()?, 0);
         }
