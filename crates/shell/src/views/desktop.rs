@@ -1,15 +1,24 @@
 //! Desktop Glass Folders views: box chrome/grid, searchable app picker, rename, and style popovers.
 use crate::state::*;
 use crate::ui::*;
-use smooth_core::color::Color;
-use smooth_core::desktop::{grid_cols, grid_content_h, path_label, DesktopItem, BODY_PAD, COLOR_SWATCHES, DEFAULT_H, DEFAULT_W, HEADER_H, MIN_H, MIN_W, TILE_H};
+use smooth_core::color::{rgb, Color};
+use smooth_core::desktop::{
+    grid_cols, grid_content_h, path_label, BoxMode, BoxVibe, DesktopBox, DesktopItem, BODY_PAD, COLOR_SWATCHES, DEFAULT_H, DEFAULT_W, FOLDER_H, FOLDER_W, HEADER_H, MIN_H, MIN_W, TILE_H,
+};
 use smooth_core::i18n::tr;
-use smooth_core::rect;
 use smooth_core::search;
+use smooth_core::{rect, Rect};
 
 pub const RENAME_SIZE: (f32, f32) = (280.0, 96.0);
-pub const STYLE_SIZE: (f32, f32) = (296.0, 164.0);
+pub const STYLE_SIZE: (f32, f32) = (376.0, 344.0);
 const PICKER_ROW: f32 = 40.0;
+
+const MODE_PRESETS: [(BoxMode, &str, &str); 2] = [(BoxMode::Fence, "Box", "Khung"), (BoxMode::Folder, "2×2 Folder", "Thư mục 2×2")];
+
+const VIBE_PRESETS: [(BoxVibe, &str, &str); 4] =
+    [(BoxVibe::Minimal, "Minimal", "Tối giản"), (BoxVibe::Pastel, "Pastel", "Pastel"), (BoxVibe::Neon, "Neon", "Neon"), (BoxVibe::Doodle, "Doodle", "Doodle")];
+
+const BUDDY_PRESETS: [(&str, &str, &str); 6] = [("", "Off", "Tắt"), ("cat", "Cat", "Mèo"), ("mochi", "Mochi", "Mochi"), ("frog", "Frog", "Ếch"), ("fox", "Fox", "Cáo"), ("ghost", "Ghost", "Ma")];
 
 const ICON_PRESETS: [(&str, char, &str, &str); 7] = [
     ("folder", g::FOLDER, "Folder", "Thư mục"),
@@ -78,12 +87,14 @@ pub fn desk_text_for(code: &str, en: &'static str, vi: &'static str) -> &'static
 
 pub fn size(st: &State, id: u32) -> (f32, f32) {
     match st.cfg.desktop.boxes.iter().find(|b| b.id == id) {
+        Some(b) if b.mode == BoxMode::Folder && st.desk_open_folder != Some(id) => (FOLDER_W, FOLDER_H),
+        Some(b) if b.mode == BoxMode::Folder => (b.w.max(DEFAULT_W), b.h.max(DEFAULT_H)),
         Some(b) => (b.w.max(MIN_W), if b.collapsed { HEADER_H } else { b.h.max(MIN_H) }),
         None => (DEFAULT_W, DEFAULT_H),
     }
 }
 
-fn header_btn(ui: &mut Ui, r: smooth_core::Rect, glyph: char, tip: &str, act: Act) {
+fn header_btn(ui: &mut Ui, r: Rect, glyph: char, tip: &str, act: Act) {
     if ui.c.edge.is_none() {
         ui.p.fill(r, r.h / 2.0, ui.c.text.alpha(if ui.c.dark { 0.06 } else { 0.045 }));
     }
@@ -92,34 +103,161 @@ fn header_btn(ui: &mut Ui, r: smooth_core::Rect, glyph: char, tip: &str, act: Ac
     s.tip = Some(tip.into());
 }
 
+fn draw_four_point_star(ui: &mut Ui, cx: f32, cy: f32, r: f32, col: Color) {
+    let outline = vec![(8.0, 0.0), (9.6, 5.2), (10.8, 6.4), (16.0, 8.0), (10.8, 9.6), (9.6, 10.8), (8.0, 16.0), (6.4, 10.8), (5.2, 9.6), (0.0, 8.0), (5.2, 6.4), (6.4, 5.2)];
+    ui.p.contours(&[outline], rect(cx - r, cy - r, r * 2.0, r * 2.0), col);
+}
+
+/// Paint one of the 4 per-box visual vibes inside the glass surface. Disabled automatically in High Contrast.
+#[allow(clippy::too_many_arguments)]
+fn draw_vibe(ui: &mut Ui, full: Rect, rad: f32, vibe: BoxVibe, accent: Color, auto_color: bool, collapsed: bool, hovered: bool) {
+    if ui.c.edge.is_some() {
+        return;
+    }
+    match vibe {
+        BoxVibe::Minimal => {
+            let wash_h = if collapsed { full.h } else { (HEADER_H + 24.0).min(full.h) };
+            let top_alpha = if auto_color { 0.08 } else { 0.12 };
+            ui.p.fill_gradient(rect(full.x, full.y, full.w, wash_h), rad, &[(0.0, accent.alpha(top_alpha)), (1.0, accent.alpha(0.0))], false);
+        }
+        BoxVibe::Pastel => {
+            let top = accent.mix(Color::WHITE, if ui.c.dark { 0.28 } else { 0.48 }).alpha(if ui.c.dark { 0.16 } else { 0.20 });
+            let companion = rgb(0xf9a8d4).mix(accent, 0.35).mix(Color::WHITE, if ui.c.dark { 0.18 } else { 0.44 });
+            let bottom = companion.alpha(if ui.c.dark { 0.10 } else { 0.12 });
+            ui.p.fill_gradient(full, rad, &[(0.0, top), (1.0, bottom)], false);
+            ui.p.stroke(full.inset(0.75, 0.75), (rad - 0.75).max(0.0), 1.0, Color::WHITE.alpha(if ui.c.dark { 0.12 } else { 0.32 }));
+        }
+        BoxVibe::Neon => {
+            let halo = if hovered { 0.22 } else { 0.14 };
+            let top_h = (HEADER_H + 14.0).min(full.h);
+            ui.p.fill_gradient(rect(full.x, full.y, full.w, top_h), rad, &[(0.0, accent.alpha(halo)), (1.0, accent.alpha(0.0))], false);
+            if !collapsed && full.h > 64.0 {
+                let bot_h = 28.0_f32.min(full.h * 0.35);
+                ui.p.fill_gradient(rect(full.x, full.bottom() - bot_h, full.w, bot_h), rad, &[(0.0, accent.alpha(0.0)), (1.0, accent.alpha(halo * 0.75))], false);
+            }
+            ui.p.stroke(full.inset(2.0, 2.0), (rad - 2.0).max(0.0), 3.5, accent.alpha(if hovered { 0.30 } else { 0.18 }));
+            ui.p.stroke(full.inset(1.0, 1.0), (rad - 1.0).max(0.0), 1.5, accent.alpha(if hovered { 0.92 } else { 0.68 }));
+        }
+        BoxVibe::Doodle => {
+            let wash_h = if collapsed { full.h } else { (HEADER_H + 16.0).min(full.h) };
+            ui.p.fill_gradient(rect(full.x, full.y, full.w, wash_h), rad, &[(0.0, accent.alpha(0.07)), (1.0, accent.alpha(0.0))], false);
+            let ink = accent.alpha(if ui.c.dark { 0.44 } else { 0.38 });
+            let soft = ui.c.text.alpha(if ui.c.dark { 0.16 } else { 0.14 });
+            // Tuck sparkles and dots into corners so icons and titles stay unobstructed.
+            draw_four_point_star(ui, full.right() - 16.0, full.y + 14.0, 4.5, ink);
+            ui.p.circle(full.right() - 25.0, full.y + 10.0, 1.5, soft);
+            if !collapsed && full.h >= 90.0 {
+                draw_four_point_star(ui, full.x + 15.0, full.bottom() - 16.0, 3.8, ink);
+                ui.p.circle(full.x + 25.0, full.bottom() - 11.0, 1.4, ink);
+                ui.p.circle(full.x + 11.0, full.bottom() - 26.0, 1.2, soft);
+                ui.p.arc(full.x + 14.0, full.bottom() - 14.0, 9.0, 1.2, 130.0, 215.0, soft);
+                ui.p.arc(full.right() - 14.0, full.y + 14.0, 9.0, 1.2, -50.0, 35.0, soft);
+            }
+        }
+    }
+}
+
+fn draw_folder_tile(ui: &mut Ui, b: &DesktopBox, id: u32, accent: Color) {
+    let full = ui.p.area();
+    let rad = crate::views::radius(ui.st, &What::DesktopBox(id), (full.w, full.h));
+    let hovered = ui.st.desk_hovered_box == Some(id);
+    draw_vibe(ui, full, rad, b.vibe, accent, b.color.is_empty(), false, hovered);
+
+    if ui.st.desk_drop.as_ref().is_some_and(|d| d.target_box == id) {
+        ui.p.stroke(full.inset(1.0, 1.0), (rad - 1.0).max(0.0), 2.0, accent);
+    }
+
+    let grid_box = rect(full.cx() - 44.0, full.y + 12.0, 88.0, 88.0);
+    let grid_rad = 16.0;
+    if ui.c.edge.is_some() {
+        ui.plate(grid_box, grid_rad, ui.c.card);
+    } else {
+        let (top, bottom, rim) = if ui.c.dark { (Color::WHITE.alpha(0.14), rgb(0xb9c9ec).alpha(0.07), 0.22) } else { (Color::WHITE.alpha(0.68), rgb(0xfafcff).alpha(0.32), 0.72) };
+        ui.p.fill_gradient(grid_box, grid_rad, &[(0.0, top), (1.0, bottom)], false);
+        ui.p.stroke(grid_box, grid_rad, 0.9, Color::WHITE.alpha(rim));
+    }
+
+    if b.items.is_empty() {
+        ui.p.icon(g::ADD, grid_box, 20.0, ui.c.faint);
+    } else {
+        let inner = grid_box.inset(8.0, 8.0);
+        let gap = 6.0;
+        let cell = (inner.w - gap) / 2.0;
+        for (i, item) in b.items.iter().take(4).enumerate() {
+            let r = rect(inner.x + (i % 2) as f32 * (cell + gap), inner.y + (i / 2) as f32 * (cell + gap), cell, cell);
+            let icon = match item {
+                DesktopItem::App { id: app_id } => IconRef::App(app_id.clone()),
+                DesktopItem::Path { path, .. } => IconRef::File(path.clone()),
+            };
+            ui.picture(&icon, r.center(28.0, 28.0));
+        }
+        if b.items.len() > 4 {
+            let more = format!("+{}", b.items.len() - 4);
+            let bw = (ui.p.measure(&more, 9.5, 700).ceil() + 8.0).max(20.0);
+            let badge = rect(grid_box.right() - bw - 3.0, grid_box.bottom() - 16.0 - 3.0, bw, 16.0);
+            if ui.c.edge.is_some() {
+                ui.plate(badge, 8.0, ui.c.card);
+                ui.center(&more, badge, 9.5, 700, ui.c.text);
+            } else {
+                ui.p.fill(badge, 8.0, accent);
+                ui.center(&more, badge, 9.5, 700, ui.c.on_accent);
+            }
+        }
+    }
+
+    let title = if b.title.trim().is_empty() { desk_text("Folder", "Thư mục") } else { b.title.as_str() };
+    let title_r = rect(full.x + 8.0, grid_box.bottom() + 7.0, (full.w - 16.0).max(1.0), 22.0);
+    ui.center(title, title_r, 12.5, 600, ui.c.text);
+
+    let s = ui.spot(full.inset(2.0, 2.0), title, (rad - 2.0).max(0.0), Act::DesktopToggleFolder(id));
+    s.alt = Act::Open(What::Menu(Menu::DesktopBox(id)));
+    s.tip = Some(title.to_owned());
+}
+
 pub fn draw_box(ui: &mut Ui, id: u32) {
     let Some(b) = ui.st.cfg.desktop.boxes.iter().find(|b| b.id == id) else { return };
     let accent = box_accent(ui.st, &b.color);
+    if b.mode == BoxMode::Folder && ui.st.desk_open_folder != Some(id) {
+        draw_folder_tile(ui, b, id, accent);
+        return;
+    }
+
+    let is_open_folder = b.mode == BoxMode::Folder && ui.st.desk_open_folder == Some(id);
+    let collapsed = !is_open_folder && b.collapsed;
     let box_glyph = box_icon_glyph(&b.icon);
     let full = ui.p.area();
-    if ui.c.edge.is_none() {
-        let rad = crate::views::radius(ui.st, &What::DesktopBox(id), (full.w, full.h));
-        let wash_h = if b.collapsed { full.h } else { (HEADER_H + 24.0).min(full.h) };
-        let top_alpha = if b.color.is_empty() { 0.08 } else { 0.12 };
-        ui.p.fill_gradient(rect(full.x, full.y, full.w, wash_h), rad, &[(0.0, accent.alpha(top_alpha)), (1.0, accent.alpha(0.0))], false);
-    }
+    let rad = crate::views::radius(ui.st, &What::DesktopBox(id), (full.w, full.h));
+    let hovered = ui.st.desk_hovered_box == Some(id);
+    draw_vibe(ui, full, rad, b.vibe, accent, b.color.is_empty(), collapsed, hovered);
+
+    let drop_vis = ui.st.desk_drop.as_ref().filter(|d| d.target_box == id);
+    let show_chrome = ui.c.edge.is_some() || hovered || ui.st.desk_active_popover == Some(id) || drop_vis.is_some();
+
     let mut a = full;
     let head = a.cut_top(HEADER_H);
 
     let mut controls = head.inset(10.0, 0.0);
-    let more_r = controls.cut_right(26.0).center(24.0, 24.0);
-    header_btn(ui, more_r, g::MORE, desk_text("More options", "Tùy chọn khác"), Act::Open(What::Menu(Menu::DesktopBox(id))));
-    controls.cut_right(4.0);
-    let col_r = controls.cut_right(26.0).center(24.0, 24.0);
-    let (gl, tip) = if b.collapsed { (g::DOWN, desk_text("Expand", "Mở rộng")) } else { (g::UP, desk_text("Collapse", "Thu gọn")) };
-    header_btn(ui, col_r, gl, tip, Act::DesktopToggleCollapse(id));
-    controls.cut_right(4.0);
-    let add_r = controls.cut_right(26.0).center(24.0, 24.0);
-    header_btn(ui, add_r, g::ADD, desk_text("Add apps", "Thêm ứng dụng"), Act::DesktopOpenPicker(id));
-    if ui.st.cfg.desktop.locked {
+    if show_chrome {
+        let more_r = controls.cut_right(26.0).center(24.0, 24.0);
+        header_btn(ui, more_r, g::MORE, desk_text("More options", "Tùy chọn khác"), Act::Open(What::Menu(Menu::DesktopBox(id))));
         controls.cut_right(4.0);
-        let lock_r = controls.cut_right(22.0).center(22.0, 22.0);
-        header_btn(ui, lock_r, g::LOCK, desk_text("Unlock box positions", "Mở khóa vị trí khung"), Act::DesktopToggleLock);
+        let col_r = controls.cut_right(26.0).center(24.0, 24.0);
+        let (gl, tip, col_act) = if is_open_folder {
+            (g::UP, desk_text("Fold folder", "Thu gọn thư mục"), Act::DesktopToggleFolder(id))
+        } else if collapsed {
+            (g::DOWN, desk_text("Expand", "Mở rộng"), Act::DesktopToggleCollapse(id))
+        } else {
+            (g::UP, desk_text("Collapse", "Thu gọn"), Act::DesktopToggleCollapse(id))
+        };
+        header_btn(ui, col_r, gl, tip, col_act);
+        controls.cut_right(4.0);
+        let add_r = controls.cut_right(26.0).center(24.0, 24.0);
+        header_btn(ui, add_r, g::ADD, desk_text("Add apps", "Thêm ứng dụng"), Act::DesktopOpenPicker(id));
+        if ui.st.cfg.desktop.locked {
+            controls.cut_right(4.0);
+            let lock_r = controls.cut_right(22.0).center(22.0, 22.0);
+            header_btn(ui, lock_r, g::LOCK, desk_text("Unlock box positions", "Mở khóa vị trí khung"), Act::DesktopToggleLock);
+        }
     }
 
     let pill_r = controls.cut_left(24.0).center(24.0, 24.0);
@@ -154,19 +292,15 @@ pub fn draw_box(ui: &mut Ui, id: u32) {
         ui.text(title, controls, 13.5, 600, ui.c.text);
     }
 
-    let drop_vis = ui.st.desk_drop.as_ref().filter(|d| d.target_box == id);
     if drop_vis.is_some() {
-        let full = ui.p.area();
-        let rad = crate::views::radius(ui.st, &What::DesktopBox(id), (full.w, full.h));
         ui.p.stroke(full.inset(1.0, 1.0), (rad - 1.0).max(0.0), 2.0, accent);
     }
 
-    if b.collapsed {
+    if collapsed {
         return;
     }
 
     if !ui.st.cfg.desktop.locked {
-        let full = ui.p.area();
         let grip_col = if ui.c.edge.is_some() { ui.c.faint } else { ui.c.faint.alpha(ui.c.faint.a * 0.72) };
         for (dx, dy) in [(6.0, 6.0), (10.5, 6.0), (6.0, 10.5)] {
             ui.p.circle(full.right() - dx, full.bottom() - dy, 1.1, grip_col);
@@ -195,7 +329,7 @@ pub fn draw_box(ui: &mut Ui, id: u32) {
 
 pub fn body_box(ui: &mut Ui, id: u32) {
     let Some(b) = ui.st.cfg.desktop.boxes.iter().find(|b| b.id == id) else { return };
-    if b.items.is_empty() {
+    if b.items.is_empty() || (b.mode == BoxMode::Folder && ui.st.desk_open_folder != Some(id)) {
         return;
     }
     let accent = box_accent(ui.st, &b.color);
@@ -311,8 +445,28 @@ pub fn draw_rename(ui: &mut Ui, _box_id: u32) {
     ui.field(row, Field::DesktopTitle, desk_text("Box name", "Tên khung"), None, 13.0);
 }
 
+fn style_chip(ui: &mut Ui, r: Rect, label: &str, selected: bool, accent: Color, act: Act) {
+    if selected {
+        if ui.c.edge.is_some() {
+            ui.chosen(r, 9.0, 0.0);
+        } else {
+            ui.p.fill(r, 9.0, accent.alpha(if ui.c.dark { 0.22 } else { 0.16 }));
+            ui.p.stroke(r.inset(0.75, 0.75), 8.25, 1.5, accent);
+        }
+    } else {
+        ui.plate(r, 9.0, ui.c.well);
+    }
+    ui.center(label, r.inset(3.0, 0.0), 11.5, if selected { 600 } else { 500 }, if selected { accent } else { ui.c.text });
+    let s = ui.spot(r, label, 9.0, act);
+    s.role = Role::Radio(selected);
+    s.tip = Some(label.into());
+}
+
 pub fn draw_style(ui: &mut Ui, box_id: u32) {
     let Some(b) = ui.st.cfg.desktop.boxes.iter().find(|b| b.id == box_id) else { return };
+    let cur_mode = b.mode;
+    let cur_vibe = b.vibe;
+    let cur_buddy = b.buddy.as_str();
     let cur_icon = if b.icon.is_empty() { "folder" } else { b.icon.as_str() };
     let cur_color = b.color.as_str();
     let accent = box_accent(ui.st, cur_color);
@@ -320,17 +474,47 @@ pub fn draw_style(ui: &mut Ui, box_id: u32) {
     let mut a = ui.p.area().inset(14.0, 12.0);
     let mut head = a.cut_top(24.0);
     ui.icon_button(head.cut_right(24.0).center(24.0, 24.0), g::CLOSE, tr("Close"), Act::Close);
-    ui.text(desk_text("Icon & color", "Đổi icon & màu"), head, 13.5, 600, ui.c.text);
+    ui.text(desk_text("Decorate box", "Trang trí khung"), head, 13.5, 600, ui.c.text);
 
+    // 1. Box mode: Fence | 2x2 Folder
     a.cut_top(6.0);
+    ui.text(desk_text("Box mode", "Kiểu khung"), a.cut_top(15.0), 11.5, 500, ui.c.dim);
+    a.cut_top(4.0);
+    let mode_row = a.cut_top(30.0);
+    for (cell, &(mode, en, vi)) in mode_row.columns(2, 8.0).into_iter().zip(&MODE_PRESETS) {
+        style_chip(ui, cell, desk_text(en, vi), cur_mode == mode, accent, Act::DesktopSetMode(box_id, mode));
+    }
+
+    // 2. Box vibe: Minimal | Pastel | Neon | Doodle
+    a.cut_top(8.0);
+    ui.text(desk_text("Vibe", "Vibe trang trí"), a.cut_top(15.0), 11.5, 500, ui.c.dim);
+    a.cut_top(4.0);
+    let vibe_row = a.cut_top(30.0);
+    for (cell, &(vibe, en, vi)) in vibe_row.columns(4, 6.0).into_iter().zip(&VIBE_PRESETS) {
+        style_chip(ui, cell, desk_text(en, vi), cur_vibe == vibe, accent, Act::DesktopSetVibe(box_id, vibe));
+    }
+
+    // 3. Peeking mascot: Off | 5 chibi presets | PNG…
+    a.cut_top(8.0);
+    ui.text(desk_text("Mascot", "Nhân vật"), a.cut_top(15.0), 11.5, 500, ui.c.dim);
+    a.cut_top(4.0);
+    let buddy_row = a.cut_top(30.0);
+    let buddy_cells = buddy_row.columns(7, 4.0);
+    for (cell, &(key, en, vi)) in buddy_cells.iter().take(6).zip(&BUDDY_PRESETS) {
+        let selected = if key.is_empty() { cur_buddy.is_empty() } else { cur_buddy.eq_ignore_ascii_case(key) };
+        style_chip(ui, *cell, desk_text(en, vi), selected, accent, Act::DesktopSetBuddy(box_id, key.to_owned()));
+    }
+    if let Some(&png_cell) = buddy_cells.get(6) {
+        let is_custom = cur_buddy.starts_with("file:");
+        style_chip(ui, png_cell, desk_text("PNG…", "PNG…"), is_custom, accent, Act::DesktopPickBuddy(box_id));
+    }
+
+    // 4. Header icon: 7 Fluent icons
+    a.cut_top(8.0);
     ui.text(desk_text("Icon", "Biểu tượng"), a.cut_top(15.0), 11.5, 500, ui.c.dim);
-    a.cut_top(3.0);
-    let mut icon_row = a.cut_top(36.0);
-    for (idx, &(key, glyph, en, vi)) in ICON_PRESETS.iter().enumerate() {
-        let cell = icon_row.cut_left(34.0);
-        if idx + 1 < ICON_PRESETS.len() {
-            icon_row.cut_left(5.0);
-        }
+    a.cut_top(4.0);
+    let icon_row = a.cut_top(34.0);
+    for (cell, &(key, glyph, en, vi)) in icon_row.columns(7, 6.0).into_iter().zip(&ICON_PRESETS) {
         let selected = cur_icon == key;
         if selected {
             if ui.c.edge.is_some() {
@@ -350,9 +534,10 @@ pub fn draw_style(ui: &mut Ui, box_id: u32) {
         s.tip = Some(label.into());
     }
 
+    // 5. Accent color: Automatic + 7 swatches
     a.cut_top(8.0);
     ui.text(desk_text("Accent color", "Màu nhấn"), a.cut_top(15.0), 11.5, 500, ui.c.dim);
-    a.cut_top(3.0);
+    a.cut_top(4.0);
     let mut color_row = a.cut_top(30.0);
     let cell_w = color_row.w / (COLOR_SWATCHES.len() + 1) as f32;
     let default_accent = ui.c.accent;
@@ -416,11 +601,36 @@ mod tests {
     }
 
     #[test]
-    fn style_popover_emits_icon_and_color_actions_that_update_box() {
+    fn style_popover_emits_mode_vibe_buddy_icon_and_color_actions() {
         let easel = crate::ui::tests::Easel::new();
         let mut st = crate::ui::tests::state();
-        st.cfg.desktop.boxes.push(smooth_core::desktop::DesktopBox { id: 4, title: "Dev".into(), ..Default::default() });
+        st.cfg.desktop.boxes.push(DesktopBox { id: 4, title: "Dev".into(), ..Default::default() });
         let out = easel.draw(&st, crate::ui::tests::screen(1080.0), STYLE_SIZE, |ui| draw_style(ui, 4));
+        let mode_acts: Vec<(u32, BoxMode)> = out
+            .spots
+            .iter()
+            .filter_map(|s| match &s.act {
+                Act::DesktopSetMode(id, mode) => Some((*id, *mode)),
+                _ => None,
+            })
+            .collect();
+        let vibe_acts: Vec<(u32, BoxVibe)> = out
+            .spots
+            .iter()
+            .filter_map(|s| match &s.act {
+                Act::DesktopSetVibe(id, vibe) => Some((*id, *vibe)),
+                _ => None,
+            })
+            .collect();
+        let buddy_acts: Vec<(u32, String)> = out
+            .spots
+            .iter()
+            .filter_map(|s| match &s.act {
+                Act::DesktopSetBuddy(id, buddy) => Some((*id, buddy.clone())),
+                _ => None,
+            })
+            .collect();
+        let pick_buddy = out.spots.iter().filter(|s| matches!(s.act, Act::DesktopPickBuddy(4))).count();
         let icon_acts: Vec<(u32, String)> = out
             .spots
             .iter()
@@ -437,23 +647,31 @@ mod tests {
                 _ => None,
             })
             .collect();
+        assert_eq!(mode_acts.len(), 2, "Fence + Folder mode choices");
+        assert_eq!(vibe_acts.len(), 4, "4 vibe choices");
+        assert_eq!(buddy_acts.len(), 6, "Off + 5 chibi buddy presets");
+        assert_eq!(pick_buddy, 1, "PNG picker button present");
         assert_eq!(icon_acts.len(), 7, "7 icon choices");
         assert_eq!(color_acts.len(), 8, "auto + 7 color swatches");
         assert!(out.spots.iter().any(|s| matches!(s.act, Act::Close)), "close button present");
 
+        assert!(smooth_core::desktop::set_box_mode(&mut st.cfg.desktop.boxes, 4, BoxMode::Folder));
+        assert!(smooth_core::desktop::set_box_vibe(&mut st.cfg.desktop.boxes, 4, BoxVibe::Neon));
+        assert!(smooth_core::desktop::set_box_buddy(&mut st.cfg.desktop.boxes, 4, "mochi"));
         let (id, icon) = icon_acts.iter().find(|(_, k)| k == "code").unwrap();
         assert!(smooth_core::desktop::set_box_icon(&mut st.cfg.desktop.boxes, *id, icon));
         let (id, color) = color_acts.iter().find(|(_, c)| c == "#8b5cf6").unwrap();
         assert!(smooth_core::desktop::set_box_color(&mut st.cfg.desktop.boxes, *id, color));
-        assert_eq!((st.cfg.desktop.boxes[0].icon.as_str(), st.cfg.desktop.boxes[0].color.as_str()), ("code", "#8b5cf6"));
+        let b = &st.cfg.desktop.boxes[0];
+        assert_eq!((b.mode, b.vibe, b.buddy.as_str(), b.icon.as_str(), b.color.as_str()), (BoxMode::Folder, BoxVibe::Neon, "mochi", "code", "#8b5cf6"));
     }
 
     #[test]
-    fn desktop_box_header_offers_more_menu_add_and_collapse_and_renders_running_apps() {
+    fn desktop_box_auto_hides_header_chrome_until_hovered_or_high_contrast() {
         let easel = crate::ui::tests::Easel::new();
         let mut st = crate::ui::tests::state();
         st.tasks.push(smooth_core::tasks::Task { id: "app.code".into(), windows: vec![101], pinned: false });
-        st.cfg.desktop.boxes.push(smooth_core::desktop::DesktopBox {
+        st.cfg.desktop.boxes.push(DesktopBox {
             id: 9,
             title: "Dev".into(),
             icon: "code".into(),
@@ -461,6 +679,13 @@ mod tests {
             items: vec![DesktopItem::App { id: "app.code".into() }],
             ..Default::default()
         });
+
+        // Idle: header chrome buttons are hidden.
+        let idle_out = easel.draw(&st, crate::ui::tests::screen(1080.0), (DEFAULT_W, DEFAULT_H), |ui| draw_box(ui, 9));
+        assert!(idle_out.spots.is_empty(), "idle box hides + / ^ / ••• header chrome");
+
+        // Hovered: header chrome buttons appear.
+        st.desk_hovered_box = Some(9);
         let box_out = easel.draw(&st, crate::ui::tests::screen(1080.0), (DEFAULT_W, DEFAULT_H), |ui| draw_box(ui, 9));
         assert!(box_out.spots.iter().any(|s| matches!(s.act, Act::Open(What::Menu(Menu::DesktopBox(9))))), "••• opens DesktopBox menu");
         assert!(box_out.spots.iter().any(|s| matches!(s.act, Act::DesktopOpenPicker(9))), "+ opens app picker");
@@ -469,5 +694,78 @@ mod tests {
         let body_out = easel.draw(&st, crate::ui::tests::screen(1080.0), (body_rect.w, body_h), |ui| body_box(ui, 9));
         assert_eq!(body_out.spots.len(), 1);
         assert!(matches!(body_out.spots[0].act, Act::DesktopOpenItem(9, 0)));
+
+        // High Contrast: header chrome always visible even when idle.
+        st.desk_hovered_box = None;
+        st.pal = smooth_core::color::Palette::contrast(smooth_core::color::Contrast {
+            window: rgb(0x000000),
+            text: rgb(0xffffff),
+            highlight: rgb(0xd6b4fd),
+            highlight_text: rgb(0x2b2b2b),
+            link: rgb(0x8080ff),
+        });
+        let hc_out = easel.draw(&st, crate::ui::tests::screen(1080.0), (DEFAULT_W, DEFAULT_H), |ui| draw_box(ui, 9));
+        assert!(hc_out.spots.iter().any(|s| matches!(s.act, Act::DesktopOpenPicker(9))), "High Contrast keeps header chrome visible");
+    }
+
+    #[test]
+    fn folder_2x2_tile_renders_toggles_and_unfolds_with_fold_button() {
+        let easel = crate::ui::tests::Easel::new();
+        let mut st = crate::ui::tests::state();
+        let items: Vec<DesktopItem> = (0..6).map(|i| DesktopItem::App { id: format!("app.{i}") }).collect();
+        st.cfg.desktop.boxes.push(DesktopBox { id: 12, title: "Games".into(), mode: BoxMode::Folder, items, ..Default::default() });
+
+        // Compact 2x2 tile emits DesktopToggleFolder and Menu::DesktopBox on right-click, with no scrollable body.
+        assert_eq!(size(&st, 12), (FOLDER_W, FOLDER_H));
+        let folded = easel.draw(&st, crate::ui::tests::screen(1080.0), (FOLDER_W, FOLDER_H), |ui| draw_box(ui, 12));
+        assert!(folded.body.is_none(), "compact folder has no scrollable body");
+        assert_eq!(folded.spots.len(), 1);
+        assert!(matches!(folded.spots[0].act, Act::DesktopToggleFolder(12)));
+        assert!(matches!(folded.spots[0].alt, Act::Open(What::Menu(Menu::DesktopBox(12)))));
+
+        // Empty compact folder also renders cleanly.
+        st.cfg.desktop.boxes.push(DesktopBox { id: 13, title: "".into(), mode: BoxMode::Folder, ..Default::default() });
+        let empty = easel.draw(&st, crate::ui::tests::screen(1080.0), (FOLDER_W, FOLDER_H), |ui| draw_box(ui, 13));
+        assert!(matches!(empty.spots[0].act, Act::DesktopToggleFolder(13)));
+
+        // Unfolded folder shows full body grid and fold button emits DesktopToggleFolder(12).
+        st.desk_open_folder = Some(12);
+        st.desk_hovered_box = Some(12);
+        assert_eq!(size(&st, 12), (DEFAULT_W, DEFAULT_H));
+        let open = easel.draw(&st, crate::ui::tests::screen(1080.0), (DEFAULT_W, DEFAULT_H), |ui| draw_box(ui, 12));
+        assert!(open.spots.iter().any(|s| matches!(s.act, Act::DesktopToggleFolder(12))), "unfolded folder header button folds back");
+        let (body_rect, body_h) = open.body.expect("unfolded folder has scrollable body");
+        let body_out = easel.draw(&st, crate::ui::tests::screen(1080.0), (body_rect.w, body_h), |ui| body_box(ui, 12));
+        assert_eq!(body_out.spots.len(), 6);
+        assert!(matches!(body_out.spots[0].act, Act::DesktopOpenItem(12, 0)));
+    }
+
+    #[test]
+    fn all_four_vibes_render_cleanly_in_light_dark_and_high_contrast() {
+        let easel = crate::ui::tests::Easel::new();
+        let palettes = [
+            smooth_core::color::Palette::new(false, rgb(0x3b82f6), 0.7),
+            smooth_core::color::Palette::new(true, rgb(0x3b82f6), 0.7),
+            smooth_core::color::Palette::contrast(smooth_core::color::Contrast {
+                window: rgb(0x000000),
+                text: rgb(0xffffff),
+                highlight: rgb(0xd6b4fd),
+                highlight_text: rgb(0x2b2b2b),
+                link: rgb(0x8080ff),
+            }),
+        ];
+        for pal in palettes {
+            for vibe in [BoxVibe::Minimal, BoxVibe::Pastel, BoxVibe::Neon, BoxVibe::Doodle] {
+                for mode in [BoxMode::Fence, BoxMode::Folder] {
+                    let mut st = crate::ui::tests::state();
+                    st.pal = pal;
+                    st.desk_hovered_box = Some(1);
+                    st.cfg.desktop.boxes.push(DesktopBox { id: 1, title: "Vibe".into(), color: "#f43f5e".into(), mode, vibe, ..Default::default() });
+                    let sz = size(&st, 1);
+                    let out = easel.draw(&st, crate::ui::tests::screen(1080.0), sz, |ui| draw_box(ui, 1));
+                    assert!(!out.spots.is_empty(), "{mode:?} {vibe:?} should emit interactive spots");
+                }
+            }
+        }
     }
 }

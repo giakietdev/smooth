@@ -779,13 +779,17 @@ fn desktop(l: &mut List) {
             desk_text("Disconnected screen", "Màn hình đã rút dây").into()
         };
         let count_word = desk_text(if b.items.len() == 1 { "item" } else { "items" }, "mục");
-        let sub = format!("{mon_name} · {} {count_word}", b.items.len());
+        let mode_tag = if b.mode == smooth_core::desktop::BoxMode::Folder { " · 2×2" } else { "" };
+        let sub = format!("{mon_name} · {} {count_word}{mode_tag}", b.items.len());
         let needs_move = !here_key.is_empty() && b.monitor != here_key;
-        let ctl = 72.0 + if needs_move { move_w + 8.0 } else { 0.0 };
+        let ctl = 108.0 + if needs_move { move_w + 8.0 } else { 0.0 };
         let Some(q) = l.row(&title, &sub, ctl) else { continue };
         let mut right = q.right();
         let del_r = rect(right - 32.0, q.cy() - 16.0, 32.0, 32.0);
         l.ui.icon_button(del_r, g::DELETE, desk_text("Delete box", "Xóa khung"), Act::DesktopDelete(b.id)).detail = title.clone();
+        right -= 36.0;
+        let style_r = rect(right - 32.0, q.cy() - 16.0, 32.0, 32.0);
+        l.ui.icon_button(style_r, g::BRUSH, desk_text("Decorate box", "Trang trí khung"), Act::DesktopOpenStyle(b.id)).detail = title.clone();
         right -= 36.0;
         let ren_r = rect(right - 32.0, q.cy() - 16.0, 32.0, 32.0);
         l.ui.icon_button(ren_r, g::EDIT, desk_text("Rename box", "Đổi tên khung"), Act::DesktopOpenRename(b.id)).detail = title.clone();

@@ -81,7 +81,7 @@ pub fn title(st: &State, w: &What) -> String {
         }
         What::DesktopPicker(_) => desktop::desk_text("Add apps", "Thêm ứng dụng").into(),
         What::DesktopRename(_) => desktop::desk_text("Rename box", "Đổi tên khung").into(),
-        What::DesktopStyle(_) => desktop::desk_text("Icon & color", "Đổi icon & màu").into(),
+        What::DesktopStyle(_) => desktop::desk_text("Decorate box", "Trang trí khung").into(),
         What::Switcher => tr("Switch windows").into(),
         What::Menu(Menu::Uninstall(id)) => menu::question(st, id),
         What::Menu(Menu::End(p)) => menu::ending(st, p),
@@ -257,7 +257,14 @@ fn swatch(t: &str) -> Option<smooth_core::color::Color> {
 pub fn radius(st: &State, what: &What, (w, h): (f32, f32)) -> f32 {
     let round = match what {
         What::Island(_) => (w.min(h) / 2.0).min(24.0),
-        What::Menu(_) | What::Widget(smooth_core::config::Island::Tray) | What::DesktopBox(_) | What::DesktopPicker(_) | What::DesktopRename(_) | What::DesktopStyle(_) => 18.0,
+        What::DesktopBox(id) => {
+            if st.cfg.desktop.boxes.iter().any(|b| b.id == *id && b.mode == smooth_core::desktop::BoxMode::Folder && st.desk_open_folder != Some(*id)) {
+                22.0
+            } else {
+                18.0
+            }
+        }
+        What::Menu(_) | What::Widget(smooth_core::config::Island::Tray) | What::DesktopPicker(_) | What::DesktopRename(_) | What::DesktopStyle(_) => 18.0,
         What::Carried(_) => 15.0,
         What::Tip(_) => 11.0,
         What::Widget(_) | What::Weather | What::Calendar | What::Windows(_) | What::Note => 24.0,

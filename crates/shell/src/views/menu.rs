@@ -392,13 +392,33 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
         }
         Menu::DesktopBox(id) => {
             let Some(b) = st.cfg.desktop.boxes.iter().find(|b| b.id == *id) else { return vec![] };
-            let (col_gl, col_label) = if b.collapsed { (g::DOWN, super::desktop::desk_text("Expand", "Mở rộng")) } else { (g::UP, super::desktop::desk_text("Collapse", "Thu gọn")) };
+            let (mode_gl, mode_label, next_mode) = match b.mode {
+                smooth_core::desktop::BoxMode::Fence => (g::APPS, super::desktop::desk_text("Switch to 2×2 folder", "Chuyển sang Thư mục 2×2"), smooth_core::desktop::BoxMode::Folder),
+                smooth_core::desktop::BoxMode::Folder => (g::WINDOW, super::desktop::desk_text("Switch to regular box", "Chuyển sang Khung thường"), smooth_core::desktop::BoxMode::Fence),
+            };
+            let (col_gl, col_label, col_act) = match b.mode {
+                smooth_core::desktop::BoxMode::Folder => {
+                    if st.desk_open_folder == Some(*id) {
+                        (g::UP, super::desktop::desk_text("Fold folder", "Thu gọn thư mục"), Act::DesktopToggleFolder(*id))
+                    } else {
+                        (g::DOWN, super::desktop::desk_text("Open folder", "Mở thư mục"), Act::DesktopToggleFolder(*id))
+                    }
+                }
+                smooth_core::desktop::BoxMode::Fence => {
+                    if b.collapsed {
+                        (g::DOWN, super::desktop::desk_text("Expand", "Mở rộng"), Act::DesktopToggleCollapse(*id))
+                    } else {
+                        (g::UP, super::desktop::desk_text("Collapse", "Thu gọn"), Act::DesktopToggleCollapse(*id))
+                    }
+                }
+            };
             let lock_gl = if st.cfg.desktop.locked { g::CHECK } else { g::LOCK };
             vec![
                 i(g::ADD, super::desktop::desk_text("Add apps", "Thêm ứng dụng"), Act::DesktopOpenPicker(*id)),
                 i(g::EDIT, super::desktop::desk_text("Rename box", "Đổi tên khung"), Act::DesktopOpenRename(*id)),
-                i(g::BRUSH, super::desktop::desk_text("Icon & color", "Đổi icon & màu"), Act::DesktopOpenStyle(*id)),
-                i(col_gl, col_label, Act::DesktopToggleCollapse(*id)),
+                i(g::BRUSH, super::desktop::desk_text("Decorate box", "Trang trí khung"), Act::DesktopOpenStyle(*id)),
+                i(mode_gl, mode_label, Act::DesktopSetMode(*id, next_mode)),
+                i(col_gl, col_label, col_act),
                 i(lock_gl, super::desktop::desk_text("Lock box positions", "Khóa vị trí khung"), Act::DesktopToggleLock),
                 None,
                 bad(g::DELETE, super::desktop::desk_text("Delete box", "Xóa khung"), Act::DesktopDelete(*id)),
@@ -584,12 +604,19 @@ mod tests {
         });
         let box_menu = items(&st, crate::ui::tests::screen(1080.0), &Menu::DesktopBox(7));
         let box_items: Vec<_> = box_menu.into_iter().flatten().collect();
-        assert_eq!(box_items.len(), 6);
-        assert_eq!(box_items[2].glyph, g::BRUSH, "box menu offers Icon & color");
+        assert_eq!(box_items.len(), 7);
+        assert_eq!(box_items[2].glyph, g::BRUSH, "box menu offers Decorate box");
         assert!(matches!(box_items[2].act, Act::DesktopOpenStyle(7)));
-        assert_eq!(box_items[3].glyph, g::DOWN, "collapsed box offers Expand");
-        assert_eq!(box_items[4].glyph, g::CHECK, "locked state shows checkmark");
-        assert!(box_items[5].bad, "delete box is styled as destructive");
+        assert_eq!(box_items[3].glyph, g::APPS, "fence box offers switch to 2x2 folder");
+        assert!(matches!(box_items[3].act, Act::DesktopSetMode(7, smooth_core::desktop::BoxMode::Folder)));
+        assert_eq!(box_items[4].glyph, g::DOWN, "collapsed box offers Expand");
+        assert_eq!(box_items[5].glyph, g::CHECK, "locked state shows checkmark");
+        assert!(box_items[6].bad, "delete box is styled as destructive");
+
+        st.cfg.desktop.boxes[0].mode = smooth_core::desktop::BoxMode::Folder;
+        let folder_items: Vec<_> = items(&st, crate::ui::tests::screen(1080.0), &Menu::DesktopBox(7)).into_iter().flatten().collect();
+        assert!(matches!(folder_items[3].act, Act::DesktopSetMode(7, smooth_core::desktop::BoxMode::Fence)));
+        assert!(matches!(folder_items[4].act, Act::DesktopToggleFolder(7)));
 
         let item_menu = items(&st, crate::ui::tests::screen(1080.0), &Menu::DesktopItem(7, 0));
         let item_rows: Vec<_> = item_menu.into_iter().flatten().collect();
