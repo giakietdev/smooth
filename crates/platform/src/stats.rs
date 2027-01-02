@@ -209,22 +209,101 @@ impl Sampler {
     }
     /// All of them at once, also those that cannot be opened: a third of them on a normal computer.
     fn processes(&mut self) -> Vec<Entry> {
-        const PROCESSES: i32 = 5;
-        windows_core::link!("ntdll.dll" "system" fn NtQuerySystemInformation(what: i32, out: *mut u64, len: u32, needed: *mut u32) -> NTSTATUS);
-        for _ in 0..4 {
-            let (mut n, len) = (0, self.answer.len() * 8);
-            match unsafe { NtQuerySystemInformation(PROCESSES, self.answer.as_mut_ptr(), len as u32, &mut n) } {
-                STATUS_SUCCESS if n as usize <= len => {
-                    let b = unsafe { std::slice::from_raw_parts(self.answer.as_ptr() as *const u8, n as usize) };
-                    return entries(b, b.as_ptr() as usize);
-                }
-                // Some more may have started until the next try.
-                STATUS_INFO_LENGTH_MISMATCH => self.answer.resize(n as usize / 8 + 8192, 0),
-                _ => break,
+        query_processes(&mut self.answer)
+    }
+}
+
+/// Result of trimming idle working sets across user-accessible processes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TrimResult {
+    /// Physical memory reclaimed (`before_used - after_used`), saturated at 0.
+    pub freed: u64,
+    /// Number of processes whose working set was trimmed.
+    pub trimmed: usize,
+}
+
+fn mem_used_now() -> u64 {
+    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    unsafe {
+        if GlobalMemoryStatusEx(&mut m).is_ok() {
+            m.ullTotalPhys.saturating_sub(m.ullAvailPhys)
+        } else {
+            0
+        }
+    }
+}
+
+fn query_processes(answer: &mut Vec<u64>) -> Vec<Entry> {
+    const PROCESSES: i32 = 5;
+    windows_core::link!("ntdll.dll" "system" fn NtQuerySystemInformation(what: i32, out: *mut u64, len: u32, needed: *mut u32) -> NTSTATUS);
+    for _ in 0..4 {
+        let (mut n, len) = (0, answer.len() * 8);
+        match unsafe { NtQuerySystemInformation(PROCESSES, answer.as_mut_ptr(), len as u32, &mut n) } {
+            STATUS_SUCCESS if n as usize <= len => {
+                let b = unsafe { std::slice::from_raw_parts(answer.as_ptr() as *const u8, n as usize) };
+                return entries(b, b.as_ptr() as usize);
+            }
+            // Some more may have started until the next try.
+            STATUS_INFO_LENGTH_MISMATCH => answer.resize(n as usize / 8 + 8192, 0),
+            _ => break,
+        }
+    }
+    vec![]
+}
+
+fn is_trimmable_pid(pid: u32, own_pid: u32, is_shell: bool) -> bool {
+    pid > 4 && pid != own_pid && !is_shell
+}
+
+fn compute_trim_result(before_used: u64, after_used: u64, trimmed: usize) -> TrimResult {
+    TrimResult { freed: before_used.saturating_sub(after_used), trimmed }
+}
+
+/// Ask Windows to move idle pages of one user process out of its working set without closing it.
+fn trim_one(pid: u32, expected_start: Option<u64>) -> bool {
+    if !is_trimmable_pid(pid, std::process::id(), crate::wins::is_shell(pid)) {
+        return false;
+    }
+    unsafe {
+        let Ok(p) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut critical = BOOL(1);
+        let mut ok = IsProcessCritical(p, &mut critical).is_ok() && !critical.as_bool();
+        if ok {
+            if let Some(want) = expected_start {
+                let (mut started, mut b, mut c, mut d) = Default::default();
+                ok = GetProcessTimes(p, &mut started, &mut b, &mut c, &mut d).is_ok() && ft(started) == want;
             }
         }
-        vec![]
+        // `(SIZE_T)-1, (SIZE_T)-1` is the documented Win32 equivalent of `EmptyWorkingSet`.
+        let done = ok && SetProcessWorkingSetSize(p, usize::MAX, usize::MAX).is_ok();
+        let _ = CloseHandle(p);
+        done
     }
+}
+
+/// Trim idle working sets across all user-accessible processes (no UAC/admin required, never closes apps).
+pub fn trim_memory() -> TrimResult {
+    let before = mem_used_now();
+    let mut buf = Vec::new();
+    let mut trimmed = 0usize;
+    for e in query_processes(&mut buf) {
+        if trim_one(e.id.pid, Some(e.id.started)) {
+            trimmed += 1;
+        }
+    }
+    compute_trim_result(before, mem_used_now(), trimmed)
+}
+
+/// Trim idle working sets of one program and its helper processes without closing it.
+pub fn trim_program(p: &Process) -> TrimResult {
+    if !may_end(p) {
+        return TrimResult::default();
+    }
+    let before = mem_used_now();
+    let trimmed = p.all.iter().filter(|i| trim_one(i.pid, Some(i.started))).count();
+    compute_trim_result(before, mem_used_now(), trimmed)
 }
 
 /// See [`smooth_core::stats::may_end`].
@@ -440,6 +519,29 @@ mod tests {
         let out = s.sample(&Ask::default());
         assert!(out.disks.is_empty());
         assert!(s.drives.is_empty());
+    }
+    #[test]
+    fn trim_memory_guards_and_trims_child_without_closing_it() {
+        use std::os::windows::io::AsRawHandle;
+        assert!(!is_trimmable_pid(0, 1000, false));
+        assert!(!is_trimmable_pid(4, 1000, false));
+        assert!(!is_trimmable_pid(1000, 1000, false));
+        assert!(!is_trimmable_pid(2000, 1000, true));
+        assert!(is_trimmable_pid(2000, 1000, false));
+        assert_eq!(compute_trim_result(10_000, 8_500, 12), TrimResult { freed: 1_500, trimmed: 12 });
+        assert_eq!(compute_trim_result(8_000, 9_000, 5), TrimResult { freed: 0, trimmed: 5 });
+        assert!(!trim_one(std::process::id(), None));
+        assert!(mem_used_now() > 0);
+
+        let mut child = std::process::Command::new(crate::util::system("ping.exe")).args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let (mut a, mut b, mut c, mut d) = Default::default();
+        unsafe { GetProcessTimes(HANDLE(child.as_raw_handle()), &mut a, &mut b, &mut c, &mut d) }.unwrap();
+        let started = ft(a);
+        assert!(!trim_one(child.id(), Some(started + 1)), "mismatched start time must not be trimmed");
+        assert!(trim_one(child.id(), Some(started)), "matching user child process should trim cleanly");
+        assert!(child.try_wait().unwrap().is_none(), "trimming working set must keep the process alive");
+        let _ = child.kill();
+        let _ = child.wait();
     }
     #[test]
     fn disks_nobody_looks_at_keep_their_last_reading() {

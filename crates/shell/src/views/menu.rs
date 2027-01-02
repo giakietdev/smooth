@@ -151,7 +151,11 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
         Menu::Program(p) => {
             let mut v = vec![i(g::FOLDER, tr("Show in folder"), Act::Reveal(p.exe.clone()))];
             if may_end(p) {
-                v.extend([None, bad(g::STOP, tr("End task"), Act::Open(What::Menu(Menu::End(p.clone()))))]);
+                v.extend([
+                    i(g::BOLT, super::desktop::desk_text("Trim memory", "Thu gọn bộ nhớ"), Act::TrimProgram(p.clone())),
+                    None,
+                    bad(g::STOP, tr("End task"), Act::Open(What::Menu(Menu::End(p.clone())))),
+                ]);
             }
             v
         }

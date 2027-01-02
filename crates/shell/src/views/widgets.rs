@@ -93,7 +93,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
         Island::Memory => {
             let s = &st.stats;
             meter_title(ui, &mut a, tr("Memory"), &format!("{} / {}", bytes(s.mem_used), bytes(s.mem_total)));
-            big(ui, &mut a, part(s.mem_used, s.mem_total), tr("in use"));
+            memory_card(ui, &mut a, part(s.mem_used, s.mem_total));
             top(ui, a, By::Memory);
         }
         Island::Cpu => {
@@ -231,17 +231,41 @@ fn lately(ui: &mut Ui, a: &mut Rect, load: f32, loads: &std::collections::VecDeq
     ui.text(&percent(load), r.cut_left(86.0), 26.0, 600, ui.c.text);
     curve(ui, r, loads, 60, 2.0);
 }
-fn big(ui: &mut Ui, a: &mut Rect, v: f32, what: &str) {
-    let c = ui.c;
+fn memory_card(ui: &mut Ui, a: &mut Rect, v: f32) {
+    let (st, c) = (ui.st, ui.c);
     let r = a.cut_top(80.0);
     a.cut_top(12.0);
     ui.card(r);
-    let mut q = r.inset(16.0, 0.0);
+    let mut q = r.inset(14.0, 0.0);
     let ring = q.cut_left(56.0);
     ui.p.ring(ring.cx(), ring.cy(), 24.0, 6.0, v, load_color(&c, v), c.track);
-    q.cut_left(16.0);
+    q.cut_left(14.0);
+
+    let (btn_label, btn_glyph, btn_kind, btn_act) = if st.mem_trimming {
+        (super::desktop::desk_text("Trimming...", "Đang dọn..."), None, Kind::Quiet, Act::None)
+    } else {
+        (super::desktop::desk_text("Trim", "Thu gọn"), Some(g::BOLT), Kind::Normal, Act::TrimMemory)
+    };
+    let btn_w = (ui.p.measure(btn_label, 13.0, 600) + if btn_glyph.is_some() { 38.0 } else { 20.0 }).clamp(82.0, 112.0);
+    let btn_r = q.cut_right(btn_w).center(btn_w, 32.0);
+    let spot = ui.button(btn_r, btn_glyph, btn_label, btn_kind, btn_act);
+    spot.tip = Some(super::desktop::desk_text("Trim idle app memory (keeps all apps open)", "Thu gọn bộ nhớ nhàn rỗi — không đóng ứng dụng").into());
+    q.cut_right(8.0);
+
     ui.text(&percent(v), rect(q.x, q.cy() - 25.0, q.w, 32.0), 26.0, 600, c.text);
-    ui.text(what, rect(q.x, q.cy() + 7.0, q.w, 18.0), 12.5, 400, c.dim);
+    let (sub, col, wt) = if st.mem_trimming {
+        (super::desktop::desk_text("Trimming...", "Đang thu gọn...").to_string(), c.dim, 400)
+    } else if let Some((freed, until)) = st.mem_trimmed.filter(|(_, u)| *u > std::time::Instant::now()) {
+        let _ = until;
+        if freed >= 1 << 20 {
+            (format!("{} {}", super::desktop::desk_text("Freed", "Gọn"), bytes(freed)), c.good, 600)
+        } else {
+            (super::desktop::desk_text("Already tidy", "Đã gọn sẵn").to_string(), c.dim, 400)
+        }
+    } else {
+        (tr("in use").to_string(), c.dim, 400)
+    };
+    ui.text(&sub, rect(q.x, q.cy() + 7.0, q.w, 18.0), 12.0, wt, col);
 }
 
 /// Small loads with a digit after the point, or everything would be 0%.
@@ -992,5 +1016,38 @@ mod tests {
         st.track.as_mut().unwrap().title = " ".into();
         st.away.clear();
         assert_eq!(shown(&st), [1, 2], "nobody knows which one it is");
+    }
+
+    #[test]
+    fn memory_widget_exposes_trim_button_and_disables_while_trimming() {
+        use windows::Win32::System::WinRT::*;
+        let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+        let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
+        let gfx = smooth_compose::Gfx::new().unwrap();
+        let ctx = Ctx { w: 1920.0, h: 1080.0, monitor: 1, apps: 1 };
+        let what = What::Widget(Island::Memory);
+        let spots = |st: &State| {
+            let (w, h) = size(st, ctx, &what);
+            let mut out = vec![];
+            gfx.offscreen(w.ceil() as u32, h.ceil() as u32, 1.0, |p| {
+                p.inner(rect(0.0, 0.0, w, h), |p| {
+                    let mut ui = Ui::new(p, st, ctx);
+                    draw(&mut ui, &what);
+                    out = ui.out.spots;
+                })
+            })
+            .unwrap();
+            out
+        };
+        let mut st = example();
+        st.stats.mem_used = 11 << 30;
+        st.stats.mem_total = 16 << 30;
+        let idle_spots = spots(&st);
+        let trim = idle_spots.iter().find(|s| matches!(s.act, Act::TrimMemory)).expect("memory card should have a trim button");
+        assert!(trim.tip.is_some());
+
+        st.mem_trimming = true;
+        let busy_spots = spots(&st);
+        assert!(busy_spots.iter().all(|s| !matches!(s.act, Act::TrimMemory)), "trim button should disable while trimming");
     }
 }

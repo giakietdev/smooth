@@ -96,6 +96,8 @@ pub enum Tick {
     /// The next second on the clock of the bar.
     Clock,
     Stats,
+    /// Clear the transient "Freed X MB" note on the Memory card.
+    MemoryTrim,
     /// Something the pill shows has run out.
     Pill,
     /// The pause was more than the gap between two songs.
@@ -1119,6 +1121,12 @@ impl App {
                 };
                 let _ = self.to.stats.send(Some(ask));
             }
+            Tick::MemoryTrim => {
+                if self.st.mem_trimmed.is_some_and(|(_, until)| until <= Instant::now()) {
+                    self.st.mem_trimmed = None;
+                    self.dirty |= topic::MEMORY;
+                }
+            }
             Tick::Song => {
                 let t = self.next_track.take();
                 self.track(t);
@@ -2006,6 +2014,13 @@ impl App {
                 if self.dirty == 0 {
                     self.demand();
                 }
+            }
+            Msg::MemoryTrimmed(res) => {
+                st.mem_trimming = false;
+                st.mem_trimmed = Some((res.freed, Instant::now() + Duration::from_secs(5)));
+                self.dirty |= topic::MEMORY;
+                self.after(Tick::MemoryTrim, 5_000);
+                self.later(Tick::Stats, 120);
             }
             Msg::Copied(c) => self.copied(c),
             Msg::Brought(all, text) => self.brought(all, text),

@@ -69,6 +69,7 @@ pub enum Msg {
     Numbers(os::badges::Numbers),
     Windows(os::wins::Change),
     Stats(os::stats::Stats, Option<Vec<os::stats::Process>>),
+    MemoryTrimmed(os::stats::TrimResult),
     Copied(Copied),
     /// Pictures dropped on the bar that were no files, and the text that came with them.
     Brought(Vec<Copied>, Option<String>),
@@ -324,6 +325,16 @@ pub fn stats(link: &Link) -> Sender<Option<os::stats::Ask>> {
         }
     });
     tx
+}
+
+pub fn trim_memory(link: &Link) {
+    let link = link.clone();
+    thread("trim-mem", move || link.send(Msg::MemoryTrimmed(os::stats::trim_memory())));
+}
+
+pub fn trim_program(link: &Link, p: os::stats::Process) {
+    let link = link.clone();
+    thread("trim-mem", move || link.send(Msg::MemoryTrimmed(os::stats::trim_program(&p))));
 }
 
 static APPS: AtomicU64 = AtomicU64::new(0);

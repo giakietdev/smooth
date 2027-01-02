@@ -313,6 +313,8 @@ pub enum Act {
     EndTask(String, Option<isize>),
     EndProcess(u32),
     EndProgram(os::stats::Process),
+    TrimMemory,
+    TrimProgram(os::stats::Process),
     Window(isize),
     ShowDesktop,
     /// Go to that virtual desktop, or look at the windows of all of them when it is on show already.
@@ -759,6 +761,10 @@ pub struct State {
     /// Those to choose from, as they were when somebody last wanted to.
     pub adapters: Vec<os::stats::Adapter>,
     pub top: Vec<os::stats::Process>,
+    /// True while a one-shot working-set memory trim is running in the background.
+    pub mem_trimming: bool,
+    /// Last memory trim result `(freed_bytes, until)` shown briefly in the Memory card.
+    pub mem_trimmed: Option<(u64, Instant)>,
 
     pub notes: Vec<os::notify::Note>,
     pub notes_denied: bool,
@@ -983,6 +989,8 @@ impl State {
             traffic: Default::default(),
             adapters: vec![],
             top: vec![],
+            mem_trimming: false,
+            mem_trimmed: None,
             notes: vec![],
             notes_denied: false,
             unfolded: None,

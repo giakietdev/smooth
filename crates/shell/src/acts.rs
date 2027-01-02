@@ -78,6 +78,8 @@ fn brings_nothing(a: &Act) -> bool {
             | Act::EndTask(..)
             | Act::EndProcess(_)
             | Act::EndProgram(_)
+            | Act::TrimMemory
+            | Act::TrimProgram(_)
             | Act::Set(_)
             | Act::Hush(..)
             | Act::Only(_)
@@ -320,6 +322,22 @@ impl App {
                     self.say(tr("Windows did not allow it"), &self.st.app_name(&p.exe));
                 }
                 self.later(Tick::Stats, 200);
+            }
+            Act::TrimMemory => {
+                if !self.st.mem_trimming {
+                    self.st.mem_trimming = true;
+                    self.st.mem_trimmed = None;
+                    self.dirty |= topic::MEMORY;
+                    jobs::trim_memory(&self.link);
+                }
+            }
+            Act::TrimProgram(p) => {
+                if !self.st.mem_trimming {
+                    self.st.mem_trimming = true;
+                    self.st.mem_trimmed = None;
+                    self.dirty |= topic::MEMORY;
+                    jobs::trim_program(&self.link, p);
+                }
             }
             Act::Window(h) => self.pick_window(h),
             Act::ShowDesktop => self.show_desktop(),
